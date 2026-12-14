@@ -57,3 +57,38 @@ Required checks for every task: `git submodule update --init --recursive`, `forg
   - README names `mainnet-kit` as the launch branch.
   - Required checks pass.
 - Files likely touched: `README.md`.
+
+## T6: Foundry invariant tests for RelayerRegistry bond accounting and the challenge and slash state machine
+
+- Status: open
+- Why: `test/GasTank.invariant.t.sol` pins the GasTank, but `RelayerRegistry` (register, addBond, requestExit, withdrawBond, slashLate, challenge, proveUnexecutable, slashCensored, governanceSlash) has only example tests (`test/Registry.t.sol`, `test/Relay01Fix.t.sol`). A third-party review of the contracts is about to start, so the accounting should be pinned by invariants first.
+- Do: add `test/Registry.invariant.t.sol` (handler-based, same style as `GasTank.invariant.t.sol`, reuse `test/Base.t.sol` and `test/mocks/Mocks.sol`). The handler drives 2 to 3 relayers and a few watchers through register, addBond, requestExit, withdrawBond, slashLate, challenge, proveUnexecutable, slashCensored with bounded random inputs and time warps. Invariants to pin (verify each against the code first and say in the PR which ones you dropped and why):
+  1. EPH balance of the registry equals the sum of all relayer bonds (no bond is created or lost outside register, addBond, withdrawBond and slashes).
+  2. A slash never takes more than the relayer's bond, and each slash splits exactly into claimant reward (CLAIMANT_REWARD_BPS) plus bounty pool remainder; total EPH supply across registry, claimants and bounty pool is conserved.
+  3. For one (digest, relayer) pair `slashed` flips at most once and a second slash attempt reverts with AlreadySlashed.
+  4. `isActive(relayer)` is false whenever bond < activeFloor() or an exit was requested; a withdrawBond before the exit delay always reverts.
+  5. A rebutted challenge can be re-opened only while the withdrawal is executable and opens a fresh window (`challengedAt` moves forward, never back).
+- Acceptance criteria:
+  - `FOUNDRY_INVARIANT_RUNS=256 FOUNDRY_INVARIANT_DEPTH=50 forge test --match-contract RegistryInvariant -vv` passes.
+  - Full required checks pass. No change to anything under `src/`.
+  - If an invariant FAILS on the current contracts, do NOT open a public PR and do not describe the failure in the PR, issue or any commit message. Stop, keep the branch local, and write the failing sequence into a new row of the private eph-hq `INBOX.md` (claude → grok) instead. This is a possible security finding.
+- Files likely touched: `test/Registry.invariant.t.sol` only.
+- Rules: open a draft PR only; never merge, never deploy or publish, never force-push, no mainnet transactions, no public posting or outreach, no secrets in commits.
+
+## T7: Fuzz tests for StealthForwarder withdrawal rules (fee cap, time window, exclusivity, replay, digest binding)
+
+- Status: open
+- Why: `test/Forwarder.t.sol` has example tests only. The rules in `_withdraw` (fee <= maxFee and fee * 10000 <= amount * MAX_FEE_BPS, notBefore and deadline, exclusiveRelayer until exclusiveUntil, one execution per digest, one withdrawal per transaction) and `hashWithdrawal` (every field and the chain and contract bound into the digest) should hold for all inputs, not just the examples.
+- Do: add `test/Forwarder.fuzz.t.sol` on `test/Base.t.sol`. Fuzz tests (default `forge test` runs, 256 fuzz runs is fine):
+  1. fee above maxFee or above the MAX_FEE_BPS share always reverts with FeeTooHigh; a fee at the exact bound passes.
+  2. block.timestamp < notBefore reverts NotYet and > deadline reverts Expired, for random timestamps and windows (use `bound` and `vm.warp`).
+  3. a caller other than exclusiveRelayer reverts Exclusive before exclusiveUntil and passes after it.
+  4. the same withdrawal executed twice reverts AlreadyExecuted; two different withdrawals in one transaction revert OneWithdrawalPerTx (use a helper contract).
+  5. changing any single field of the Withdrawal struct (stealth, token, amount, recipient, maxFee, notBefore, deadline, exclusiveRelayer, exclusiveUntil and any others in the struct) changes `hashWithdrawal`; after `vm.chainId(other)` the digest changes too.
+  6. a stealth signature over digest A never validates for digest B (BadSigner or BadSignature).
+- Acceptance criteria:
+  - `forge test --match-path test/Forwarder.fuzz.t.sol -vv` passes.
+  - Full required checks pass. No change to anything under `src/`.
+  - If a fuzz test fails on the current contracts, do NOT open a public PR. Stop, keep the branch local, write the counterexample into a new row of the private eph-hq `INBOX.md` (claude → grok).
+- Files likely touched: `test/Forwarder.fuzz.t.sol` only.
+- Rules: open a draft PR only; never merge, never deploy or publish, never force-push, no mainnet transactions, no public posting or outreach, no secrets in commits.
