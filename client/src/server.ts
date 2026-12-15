@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { timingSafeEqual } from "node:crypto";
 import type { Address, Hex } from "viem";
 import type { RelayRequest, RelayerConfig } from "./relayer.js";
+import { matchRoute } from "./route.js";
 import { BadRequest, parseRelayRequest } from "./schema.js";
 import { NO_SPONSOR, type Receipt } from "./types.js";
 
@@ -193,7 +194,10 @@ export class RelayServer {
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
-      const url = new URL(req.url ?? "/", "http://x");
+      // Exact match on the raw target: nothing is normalised or decoded before routing (see route.ts).
+      const route = matchRoute(req.url);
+      if (!route.ok) return this.json(res, route.status, { ok: false, error: route.error });
+      const pathname = route.path;
       if (req.method === "OPTIONS" && this.cfg.corsOrigin) {
         res.writeHead(204, {
           "access-control-allow-origin": this.cfg.corsOrigin,
@@ -203,7 +207,7 @@ export class RelayServer {
         });
         return void res.end();
       }
-      if (req.method === "GET" && url.pathname === "/health") {
+      if (req.method === "GET" && pathname === "/health") {
         return this.json(res, 200, {
           ok: true,
           chainId: this.relayer.chainId,
@@ -212,7 +216,7 @@ export class RelayServer {
           uptimeSec: Math.floor((this.now() - this.startedAt) / 1000),
         });
       }
-      if (req.method === "GET" && url.pathname === "/status") {
+      if (req.method === "GET" && pathname === "/status") {
         let balanceWei: string | null = null;
         try {
           balanceWei = (await this.relayer.balance()).toString();
@@ -240,7 +244,7 @@ export class RelayServer {
           uptimeSec: Math.floor((this.now() - this.startedAt) / 1000),
         });
       }
-      if (url.pathname === "/relay") {
+      if (pathname === "/relay") {
         if (req.method !== "POST") return this.json(res, 405, { ok: false, error: "use POST" });
         return await this.relay(req, res);
       }
