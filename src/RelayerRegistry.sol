@@ -6,6 +6,7 @@ import {ECDSA} from "./lib/ECDSA.sol";
 import {SafeERC20} from "./lib/SafeERC20.sol";
 import {RelayerParams} from "./RelayerParams.sol";
 import {StealthForwarder} from "./StealthForwarder.sol";
+import {IERC20Min} from "./interfaces/IExternal.sol";
 
 /// @title RelayerRegistry
 /// @notice Relayers bond $EPH to be listed. The bond backs two kinds of promise:
@@ -13,8 +14,12 @@ import {StealthForwarder} from "./StealthForwarder.sol";
 ///         2. a standing on-chain Policy ("I relay any valid withdrawal of token K paying at least F bps,
 ///            within W seconds of it being posted on-chain").
 ///         Breaking either is proven the same way, by execution: someone else executes the withdrawal late
-///         through the forwarder, which records when and by whom. A withdrawal that can never execute can never
-///         be used to slash. Slashed EPH is burned, minus a capped reward to whoever proved the fault.
+///         through the forwarder, which records when and by whom.
+///         A withdrawal can only be challenged while it is executable (dry run through the forwarder plus a balance
+///         check), and a relayer that finds it unexecutable during its window can prove that on-chain with
+///         proveUnexecutable(). A rebutted challenge, or a Receipt excused that way, can no longer be slashed.
+///         Slashed EPH is not burned: CLAIMANT_REWARD_BPS of it goes to whoever proved the fault and the rest goes
+///         to params.bountyPool(), an address that only changes through the timelock.
 contract RelayerRegistry is EIP712 {
     using SafeERC20 for address;
 
@@ -51,6 +56,15 @@ contract RelayerRegistry is EIP712 {
     mapping(bytes32 => mapping(address => uint64)) public challengedAt;
     /// @notice Each (withdrawal, relayer) fault can be slashed once.
     mapping(bytes32 => mapping(address => bool)) public slashed;
+    /// @notice keccak256(abi.encode(stealthSig, pull)) posted with the challenge. A rebuttal must probe this exact data.
+    mapping(bytes32 => mapping(address => bytes32)) public challengeData;
+    /// @notice The relayer proved during its window that the challenged withdrawal could not execute.
+    mapping(bytes32 => mapping(address => bool)) public challengeRebutted;
+    /// @notice First time the relayer proved the stealth address held less than the withdrawal amount. Excuses a
+    ///         Receipt whose relayBy + LATE_GRACE is at or after this time. Clients must not accept a new Receipt
+    ///         for a withdrawal that already has an excuse; they read this mapping before trusting one.
+    mapping(bytes32 => mapping(address => uint64)) public excusedAt;
+
 
     event Registered(address indexed relayer, address signer, uint256 bond, bytes32 metaHash);
     event BondAdded(address indexed relayer, uint256 amount);
@@ -66,6 +80,7 @@ contract RelayerRegistry is EIP712 {
     );
     event Slashed(address indexed relayer, bytes32 indexed reason, uint256 amount, address claimant, uint256 reward);
     event Ejected(address indexed relayer, uint256 bps, bytes32 evidenceHash);
+    event Rebutted(bytes32 indexed withdrawal, address indexed relayer, bool unfunded, bool challenge);
 
     error NotAdmitted();
     error BondTooLow();
@@ -82,6 +97,12 @@ contract RelayerRegistry is EIP712 {
     error AlreadyChallenged();
     error OnlyParams();
     error WindowTooLong();
+    error NotExecutable();
+    error StillExecutable();
+    error ChallengeMismatch();
+    error ProbeGas();
+    error Rebuttal();
+    error AlreadyExecuted();
 
     constructor(address eph_, RelayerParams params_, StealthForwarder forwarder_)
         EIP712("ephemeral RelayerRegistry", "1")
@@ -136,9 +157,17 @@ contract RelayerRegistry is EIP712 {
         emit BondWithdrawn(msg.sender, r.bond);
     }
 
+    /// @notice Bond needed to stay active: MIN_BOND minus one liveness slash. register() still requires the full
+    ///         MIN_BOND, so one proven fault (or one griefing attempt that slipped through) does not knock a relayer
+    ///         offline; a second fault before topping up with addBond() does.
+    function activeFloor() public view returns (uint256) {
+        uint256 minBond = params.get(RelayerParams.Param.MIN_BOND);
+        return minBond - _livenessSlash();
+    }
+
     function isActive(address relayer) public view returns (bool) {
         Relayer memory r = relayers[relayer];
-        return r.registered && !r.ejected && r.exitAt == 0 && r.bond >= params.get(RelayerParams.Param.MIN_BOND);
+        return r.registered && !r.ejected && r.exitAt == 0 && r.bond >= activeFloor();
     }
 
     // ------------------------------------------------------------------ fault 1: broken receipt
@@ -154,6 +183,8 @@ contract RelayerRegistry is EIP712 {
         if (!r.registered) revert NotRegistered();
         if (ECDSA.recover(hashReceipt(rc), relayerSig) != r.signer) revert BadReceipt();
         _checkLate(rc.withdrawal, rc.relayer, rc.relayBy);
+        uint64 ex = excusedAt[rc.withdrawal][rc.relayer];
+        if (ex != 0 && ex <= uint256(rc.relayBy) + params.get(RelayerParams.Param.LATE_GRACE)) revert Rebuttal();
         _slashLiveness(rc.relayer, rc.withdrawal);
     }
 
@@ -177,15 +208,63 @@ contract RelayerRegistry is EIP712 {
         }
         digest = forwarder.hashWithdrawal(w);
         if (forwarder.executedAt(digest) != 0) revert PolicyNotMet();
-        if (challengedAt[digest][relayer] != 0) revert AlreadyChallenged();
+        // A rebutted challenge may be posted again once the withdrawal is executable; that opens a fresh window.
+        if (challengedAt[digest][relayer] != 0 && !challengeRebutted[digest][relayer]) revert AlreadyChallenged();
+        // RELAY-01: the withdrawal must be executable right now. Balance first (cheap, clear error), then a dry run
+        // through the forwarder's own path: stealth signature, permit / Permit2 / delegation pull, exclusivity.
+        if (!_funded(w)) revert NotExecutable();
+        if (!_probe(relayer, w, stealthSig, pull)) revert NotExecutable();
         challengedAt[digest][relayer] = uint64(block.timestamp);
         _challengeWindow[digest][relayer] = pol.window;
+        challengeData[digest][relayer] = keccak256(abi.encode(stealthSig, pull));
+        challengeRebutted[digest][relayer] = false;
         emit Challenged(digest, relayer, w, stealthSig, pull);
+    }
+
+    /// @notice Rebut a challenge or a Receipt by showing the withdrawal cannot execute right now.
+    ///         - Stealth balance below w.amount: excuses Receipts (relayBy + LATE_GRACE at or after now) and rebuts an
+    ///           open challenge. This does not depend on which pull data the relayer was given.
+    ///         - Otherwise, for an open challenge only: a dry run of the exact (stealthSig, pull) posted with the
+    ///           challenge must fail. Gas guarded, so a caller cannot make the probe fail by starving it of gas.
+    ///         Must land before the challenge window plus LATE_GRACE ends. Anyone may call; relayers watch Challenged.
+    function proveUnexecutable(
+        address relayer,
+        StealthForwarder.Withdrawal calldata w,
+        bytes calldata stealthSig,
+        StealthForwarder.Pull calldata pull
+    ) external {
+        if (!relayers[relayer].registered) revert NotRegistered();
+        bytes32 digest = forwarder.hashWithdrawal(w);
+        if (forwarder.executedAt(digest) != 0) revert AlreadyExecuted();
+        bool unfunded = !_funded(w);
+        bool done;
+        if (unfunded && excusedAt[digest][relayer] == 0) {
+            excusedAt[digest][relayer] = uint64(block.timestamp);
+            done = true;
+        }
+        uint64 at = challengedAt[digest][relayer];
+        bool open = at != 0 && !challengeRebutted[digest][relayer]
+            && block.timestamp
+                <= uint256(at) + _challengeWindow[digest][relayer] + params.get(RelayerParams.Param.LATE_GRACE);
+        if (open) {
+            bool rebut = unfunded;
+            if (!rebut) {
+                if (keccak256(abi.encode(stealthSig, pull)) != challengeData[digest][relayer]) revert ChallengeMismatch();
+                rebut = !_probe(relayer, w, stealthSig, pull);
+            }
+            if (rebut) {
+                challengeRebutted[digest][relayer] = true;
+                done = true;
+            }
+        }
+        if (!done) revert StillExecutable();
+        emit Rebutted(digest, relayer, unfunded, open);
     }
 
     function slashCensored(bytes32 digest, address relayer) external {
         uint64 at = challengedAt[digest][relayer];
         if (at == 0) revert PolicyNotMet();
+        if (challengeRebutted[digest][relayer]) revert Rebuttal();
         // The window published at challenge time is what the relayer promised; later edits do not change it.
         _checkLate(digest, relayer, at + _challengeWindow[digest][relayer]);
         _slashLiveness(relayer, digest);
@@ -225,11 +304,44 @@ contract RelayerRegistry is EIP712 {
         if (slashed[digest][relayer]) revert AlreadySlashed();
     }
 
+    function _livenessSlash() private view returns (uint256) {
+        return (params.get(RelayerParams.Param.MIN_BOND) * params.get(RelayerParams.Param.LIVENESS_SLASH_BPS)) / 10_000;
+    }
+
+    /// @dev Stealth balance covers the withdrawal. A token whose balanceOf reverts counts as unfunded.
+    function _funded(StealthForwarder.Withdrawal calldata w) private view returns (bool) {
+        (bool ok, bytes memory ret) =
+            w.token.staticcall(abi.encodeWithSelector(IERC20Min.balanceOf.selector, w.stealth));
+        return ok && ret.length >= 32 && abi.decode(ret, (uint256)) >= w.amount;
+    }
+
+    /// @dev Dry run through StealthForwarder.probe, which always reverts. Executable() means it would have run.
+    ///      Gas guard (no gas amount is hardcoded, see Eip8151.t.sol): an out of gas anywhere in the call tree burns
+    ///      the whole allotment of that frame, at least 63/64 of what it was given, even when a parent frame turns it
+    ///      into an ordinary revert or a try/catch swallows it. So a failed probe that used half or more of the gas
+    ///      left before the call is treated as out of gas and proves nothing (ProbeGas); the caller retries with more
+    ///      gas. An honest failure (no balance, no allowance, bad signature) costs a small fraction.
+    function _probe(
+        address relayer,
+        StealthForwarder.Withdrawal calldata w,
+        bytes calldata stealthSig,
+        StealthForwarder.Pull calldata pull
+    ) private returns (bool executable) {
+        uint256 g = gasleft();
+        try forwarder.probe(w, stealthSig, pull, relayer) {
+            return true; // unreachable: probe always reverts
+        } catch (bytes memory reason) {
+            uint256 used = g - gasleft();
+            if (reason.length == 4 && bytes4(reason) == StealthForwarder.Executable.selector) return true;
+            if (used >= g / 2) revert ProbeGas();
+            return false;
+        }
+    }
+
     function _slashLiveness(address relayer, bytes32 digest) private {
         slashed[digest][relayer] = true;
         Relayer storage r = relayers[relayer];
-        uint256 amount = (params.get(RelayerParams.Param.MIN_BOND) * params.get(RelayerParams.Param.LIVENESS_SLASH_BPS))
-            / 10_000;
+        uint256 amount = _livenessSlash();
         if (amount > r.bond) amount = r.bond;
         r.bond -= uint128(amount);
         uint256 reward = (amount * params.get(RelayerParams.Param.CLAIMANT_REWARD_BPS)) / 10_000;

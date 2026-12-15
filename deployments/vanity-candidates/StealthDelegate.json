@@ -1,0 +1,13 @@
+{
+  "status": "candidate, not deployed (example: constructor arg is the v2 forwarder; a v3 deploy needs a new mine)",
+  "contract": "StealthDelegate",
+  "constructor": "constructor(address)",
+  "args": "0x73eae173b01a24A0666c2d184Ac6f2B50D539631",
+  "deployer": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+  "initCodeHash": "0x4390b52bc4af8ec1d90e6f92780e27188c4ef55a0b77d98de6dd16786f82e731",
+  "salt": "0x784b4668851042420a06543f1e106f8b872f2ba29f44e812d43b3b0fe1a48631",
+  "address": "0x000000005fb6C95F24405d439A3b7D74433E53fD",
+  "leadingZeroBytes": 4,
+  "wallSeconds": 69,
+  "castSearchTime": "68.586908034s"
+}

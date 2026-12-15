@@ -43,4 +43,6 @@ transaction gas price, capped by the voucher. Positive means the relayer is paid
 | ETH credits, 7702 first use | 183,751 | 168,645 | -15,106 |
 | ETH credits, already delegated | 144,139 | 171,145 | 27,006 |
 
+Privacy Pools withdrawals (withdrawToSink) are measured on a mainnet fork, see docs/GAS-privacy-pools.md.
+
 Generated 08/12/2026, 10:54:34 (Bratislava time).

@@ -1,0 +1,21 @@
+name: pins
+
+on:
+  push:
+    branches: [main, mainnet-kit]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pins:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Contracts build to the pinned runtime code
+        run: scripts/pins-check.sh

@@ -382,6 +382,8 @@ function writeGasTable() {
     "|---|---:|---:|---:|",
     ...meter.map(([n, used, paid]) => `| ${n} | ${used.toLocaleString("en-US")} | ${paid.toLocaleString("en-US")} | ${(paid - used).toLocaleString("en-US")} |`),
     "",
+    "Privacy Pools withdrawals (withdrawToSink) are measured on a mainnet fork, see docs/GAS-privacy-pools.md.",
+    "",
     `Generated ${new Date().toLocaleString("en-GB", { timeZone: "Europe/Bratislava" })} (Bratislava time).`,
     "",
   ];

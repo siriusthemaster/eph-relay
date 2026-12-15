@@ -14,7 +14,7 @@ remappings = [
   "solmate/=lib/solmate/",
   "permit2/=lib/permit2/",
 ]
-fs_permissions = [{ access = "read-write", path = "./deployments" }]
+fs_permissions = [{ access = "read-write", path = "./deployments" }, { access = "read", path = "./out" }, { access = "read", path = "./src" }]
 gas_reports = ["StealthForwarder", "RelayerRegistry", "GasTank", "RelayerParams", "SampledTwapOracle", "StealthDelegate"]
 
 [profile.default.fuzz]

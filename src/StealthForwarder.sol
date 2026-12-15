@@ -6,6 +6,7 @@ import {ECDSA} from "./lib/ECDSA.sol";
 import {SafeERC20} from "./lib/SafeERC20.sol";
 import {IERC20Permit, ISignatureTransfer} from "./interfaces/IExternal.sol";
 import {RelayerParams} from "./RelayerParams.sol";
+import {IStealthSink} from "./sinks/IStealthSink.sol";
 
 interface IStealthDelegate {
     function pull(address token, address to, uint256 amount) external returns (bool);
@@ -109,10 +110,17 @@ contract StealthForwarder is EIP712 {
     error Exclusive();
     error AlreadyExecuted();
     error BadSigner();
+    /// @dev The stealth address holds contract code or an ECDSA-disabled delegation (0xef0101). On a chain with EIP-8151
+    ///      ecrecover returns nothing for such an account, so its ECDSA signature cannot be checked by this contract.
+    error SignerCodeRestricted(address stealth);
     error FeeTooHigh();
     error SponsoredMustBeFree();
     error RelayerNotActive();
     error DelegateFailed();
+    error SinkMismatch();
+    /// @dev Raised by probe() when the withdrawal would have executed. probe() always reverts.
+    error Executable();
+    error OnlyRegistry();
 
     constructor(RelayerParams params_, ISignatureTransfer permit2_) EIP712("ephemeral StealthForwarder", "1") {
         params = params_;
@@ -153,29 +161,106 @@ contract StealthForwarder is EIP712 {
         returns (bytes32 digest)
     {
         uint256 gasStart = gasleft();
+        digest = _withdraw(w, stealthSig, p, fee, sp.integrator, msg.sender);
+        _meter(sp, digest, gasStart);
+    }
+
+    /// @notice Dry run for the registry: runs the exact withdraw path (signature, time and exclusivity checks, pull)
+    ///         as if `asRelayer` executed it with fee 0 and no sponsor, then always reverts. Revert data Executable()
+    ///         means the withdrawal would have gone through right now. Every state change, including token moves,
+    ///         permit nonces and the once-per-tx flag, is rolled back by the revert.
+    function probe(Withdrawal calldata w, bytes calldata stealthSig, Pull calldata p, address asRelayer) external {
+        if (msg.sender != address(registry)) revert OnlyRegistry();
+        _withdraw(w, stealthSig, p, 0, address(0), asRelayer);
+        revert Executable();
+    }
+
+    /// @notice Same as withdraw, then forwards what landed at w.recipient through a sink in the same transaction,
+    ///         for example a 0xbow Privacy Pools deposit under the precommitment fixed by `sinkParams`.
+    /// @dev The stealth key signed w.recipient, which must equal sink.sinkAddress(sinkParams). A clone sink derives
+    ///      that address by CREATE2 from its own address and the params, so a relayer that passes another sink or
+    ///      other params gets SinkMismatch, and a sink that lies about the address cannot move funds that already
+    ///      sit at the real clone. If settle reverts, the whole withdrawal reverts and the relayer is not paid.
+    function withdrawToSink(
+        Withdrawal calldata w,
+        bytes calldata stealthSig,
+        Pull calldata p,
+        uint256 fee,
+        Sponsor calldata sp,
+        IStealthSink sink,
+        bytes calldata sinkParams
+    ) external returns (bytes32 digest) {
+        uint256 gasStart = gasleft();
+        if (sink.sinkAddress(sinkParams) != w.recipient) revert SinkMismatch();
+        digest = _withdraw(w, stealthSig, p, fee, sp.integrator, msg.sender);
+        address[] memory tokens = new address[](1);
+        tokens[0] = w.token;
+        sink.settle(sinkParams, tokens);
+        _meter(sp, digest, gasStart);
+    }
+
+    /// @dev The one place that verifies the stealth key's signature. No gas amount is hardcoded anywhere on this path.
+    function _recoverStealth(bytes32 digest, bytes calldata sig) internal view virtual returns (address) {
+        return ECDSA.recoverRaw(digest, sig);
+    }
+
+    /// @dev EIP-8151 class check on raw code (EXTCODECOPY does not follow a delegation): empty code and exactly
+    ///      0xef0100 plus 20 bytes pass, everything else, including 0xef0101 plus 20 bytes, is restricted.
+    function _isRestrictedCode(address a) internal view returns (bool) {
+        bytes memory c = _rawCode(a);
+        if (c.length == 0) return false;
+        if (c.length != 23) return true;
+        return !(c[0] == 0xef && c[1] == 0x01 && c[2] == 0x00);
+    }
+
+    /// @dev Raw account code as stored in state, a delegation indicator is returned as is, not followed.
+    function _rawCode(address a) internal view virtual returns (bytes memory) {
+        return a.code;
+    }
+
+    /// @param by The relayer: checked against exclusivity, paid the fee and recorded as executor. msg.sender on the
+    ///        real paths, the relayer under test on probe().
+    function _withdraw(
+        Withdrawal calldata w,
+        bytes calldata stealthSig,
+        Pull calldata p,
+        uint256 fee,
+        address integrator,
+        address by
+    ) private returns (bytes32 digest) {
         _once();
         if (block.timestamp < w.notBefore) revert NotYet();
         if (block.timestamp > w.deadline) revert Expired();
-        if (w.exclusiveRelayer != address(0) && block.timestamp < w.exclusiveUntil && msg.sender != w.exclusiveRelayer) {
+        if (w.exclusiveRelayer != address(0) && block.timestamp < w.exclusiveUntil && by != w.exclusiveRelayer) {
             revert Exclusive();
         }
         if (fee > w.maxFee || fee * 10_000 > w.amount * params.get(RelayerParams.Param.MAX_FEE_BPS)) revert FeeTooHigh();
-        if (sp.integrator != address(0)) {
+        if (integrator != address(0)) {
             if (fee != 0) revert SponsoredMustBeFree();
-            if (!registry.isActive(msg.sender)) revert RelayerNotActive();
+            if (!registry.isActive(by)) revert RelayerNotActive();
         }
 
         digest = hashWithdrawal(w);
         if (executions[digest].at != 0) revert AlreadyExecuted();
-        if (ECDSA.recover(digest, stealthSig) != w.stealth) revert BadSigner();
-        executions[digest] = Execution(uint64(block.timestamp), msg.sender);
+        address signer = _recoverStealth(digest, stealthSig);
+        if (signer != w.stealth) {
+            if (signer == address(0)) {
+                // Nothing came back. Say why when the claimed stealth account is of a class EIP-8151 rejects.
+                if (_isRestrictedCode(w.stealth)) revert SignerCodeRestricted(w.stealth);
+                revert ECDSA.BadSignature();
+            }
+            revert BadSigner();
+        }
+        executions[digest] = Execution(uint64(block.timestamp), by);
 
-        _pull(w, p, fee);
+        _pull(w, p, fee, by);
 
-        emit Withdrawn(digest, w.stealth, msg.sender, w.token, w.amount, fee, p.mode, sp.integrator);
+        emit Withdrawn(digest, w.stealth, by, w.token, w.amount, fee, p.mode, integrator);
+    }
 
-        // Metered gas: execution so far plus calldata at 16 gas per byte (an upper bound). Base cost, the
-        // tank's own work and any EIP-7702 authorization are covered by SPONSOR_OVERHEAD_GAS.
+    /// @dev Metered gas: execution so far plus calldata at 16 gas per byte (an upper bound). Base cost, the
+    ///      tank's own work and any EIP-7702 authorization are covered by SPONSOR_OVERHEAD_GAS.
+    function _meter(Sponsor calldata sp, bytes32 digest, uint256 gasStart) private {
         if (sp.integrator != address(0)) tank.settle(sp, digest, msg.sender, gasStart - gasleft() + msg.data.length * 16);
     }
 
@@ -183,13 +268,13 @@ contract StealthForwarder is EIP712 {
         return executions[digest].at;
     }
 
-    function _pull(Withdrawal calldata w, Pull calldata p, uint256 fee) private {
+    function _pull(Withdrawal calldata w, Pull calldata p, uint256 fee, address by) private {
         uint256 net = w.amount - fee;
         if (p.mode == Mode.PERMIT) {
             // A front-run permit only sets the same allowance, so a failing permit is not fatal.
             try IERC20Permit(w.token).permit(w.stealth, address(this), w.amount, p.permitDeadline, p.v, p.r, p.s) {} catch {}
             w.token.safeTransferFrom(w.stealth, w.recipient, net);
-            if (fee != 0) w.token.safeTransferFrom(w.stealth, msg.sender, fee);
+            if (fee != 0) w.token.safeTransferFrom(w.stealth, by, fee);
         } else if (p.mode == Mode.PERMIT2) {
             ISignatureTransfer.TokenPermissions[] memory permitted = new ISignatureTransfer.TokenPermissions[](2);
             permitted[0] = ISignatureTransfer.TokenPermissions(w.token, w.amount);
@@ -197,7 +282,7 @@ contract StealthForwarder is EIP712 {
             ISignatureTransfer.SignatureTransferDetails[] memory details =
                 new ISignatureTransfer.SignatureTransferDetails[](2);
             details[0] = ISignatureTransfer.SignatureTransferDetails(w.recipient, net);
-            details[1] = ISignatureTransfer.SignatureTransferDetails(msg.sender, fee);
+            details[1] = ISignatureTransfer.SignatureTransferDetails(by, fee);
             permit2.permitTransferFrom(
                 ISignatureTransfer.PermitBatchTransferFrom(permitted, p.permit2Nonce, p.permit2Deadline),
                 details,
@@ -206,7 +291,7 @@ contract StealthForwarder is EIP712 {
             );
         } else {
             if (!IStealthDelegate(w.stealth).pull(w.token, w.recipient, net)) revert DelegateFailed();
-            if (fee != 0 && !IStealthDelegate(w.stealth).pull(w.token, msg.sender, fee)) revert DelegateFailed();
+            if (fee != 0 && !IStealthDelegate(w.stealth).pull(w.token, by, fee)) revert DelegateFailed();
         }
     }
 

@@ -5,6 +5,7 @@ import {Base} from "./Base.t.sol";
 import {StealthForwarder} from "../src/StealthForwarder.sol";
 import {RelayerRegistry} from "../src/RelayerRegistry.sol";
 import {RelayerParams} from "../src/RelayerParams.sol";
+import {ISignatureTransfer} from "../src/interfaces/IExternal.sol";
 
 contract RegistryTest is Base {
     function _signedEph(uint256 amount, uint256 maxFee)
@@ -51,6 +52,34 @@ contract RegistryTest is Base {
         vm.prank(relayer);
         vm.expectRevert(RelayerRegistry.AlreadyRegistered.selector);
         registry.register(BOND, relayer, bytes32(0));
+    }
+
+    /// @dev Launch-day path: admitInitial before wire(), then register in the same block as the deploy. No timelock wait.
+    function test_initialRelayers_registerRightAfterDeploy_noTimelock() public {
+        RelayerParams p = new RelayerParams(gov, bountyPool, 2 days, 30 days, false);
+        StealthForwarder f = new StealthForwarder(p, ISignatureTransfer(permit2));
+        RelayerRegistry r = new RelayerRegistry(address(eph), p, f);
+        address[] memory a = new address[](2);
+        a[0] = relayer;
+        a[1] = relayer2;
+        p.admitInitial(a);
+        p.wire(address(r));
+        // right away, no skip
+        vm.startPrank(relayer);
+        eph.approve(address(r), type(uint256).max);
+        r.register(BOND, relayer, bytes32(0));
+        vm.stopPrank();
+        assertTrue(r.isActive(relayer));
+        // a stranger is still refused
+        address stranger = makeAddr("stranger");
+        vm.prank(stranger);
+        vm.expectRevert(RelayerRegistry.NotAdmitted.selector);
+        r.register(BOND, stranger, bytes32(0));
+        // and the deployer can no longer admit anyone
+        address[] memory b = new address[](1);
+        b[0] = stranger;
+        vm.expectRevert(RelayerParams.AlreadyClosed.selector);
+        p.admitInitial(b);
     }
 
     function test_openAdmission_anyoneWithBond() public {
@@ -128,7 +157,7 @@ contract RegistryTest is Base {
         assertEq(eph.balanceOf(watcher), 100e18 + slash / 10);
         assertEq(eph.balanceOf(bountyPool) - poolBefore, slash - slash / 10);
         assertEq(eph.balanceOf(0x000000000000000000000000000000000000dEaD), 0, "nothing is burned");
-        assertFalse(registry.isActive(relayer), "bond below MIN_BOND, relayer must top up");
+        assertTrue(registry.isActive(relayer), "RELAY-01: one slash keeps a MIN_BOND relayer active (activeFloor)");
     }
 
     function test_slashLate_onTimeIsNotAFault() public {

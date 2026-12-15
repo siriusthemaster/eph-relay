@@ -8,7 +8,9 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "e2e": "tsx scripts/e2e-anvil.ts",
-    "test": "tsx --test test/*.test.ts"
+    "test": "tsx --test test/*.test.ts",
+    "watch": "tsx scripts/watch-challenges.ts",
+    "serve": "tsx scripts/serve.ts"
   },
   "dependencies": {
     "viem": "^2.58.10"

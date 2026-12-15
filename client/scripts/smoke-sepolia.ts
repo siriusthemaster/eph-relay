@@ -52,7 +52,21 @@ const log: { step: string; gas?: bigint; tx?: Hex; note?: string }[] = [];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const say = (s: string) => console.log(s);
 
-const walletOf = (a: PrivateKeyAccount) => createWalletClient({ account: a, chain, transport: http(RPC) });
+// Public Sepolia RPCs are load balanced: gas estimation can hit a node one block behind and report a bogus revert.
+// Nothing is broadcast when estimation fails, so retrying the call is safe.
+const walletOf = (a: PrivateKeyAccount) => {
+  const w = createWalletClient({ account: a, chain, transport: http(RPC) });
+  const write = w.writeContract.bind(w) as (args: unknown) => Promise<Hex>;
+  (w as unknown as { writeContract: (args: unknown) => Promise<Hex> }).writeContract = async (args: unknown) => {
+    for (let i = 0; ; i++) {
+      try { return await write(args); } catch (e) {
+        if (i >= 4 || !String(e).includes("reverted")) throw e;
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+  };
+  return w;
+};
 const read = <T = any>(to: Address, abi: Abi, fn: string, args: unknown[] = []) => pub.readContract({ address: to, abi, functionName: fn, args } as never) as Promise<T>;
 const chainNow = async () => (await pub.getBlock()).timestamp;
 

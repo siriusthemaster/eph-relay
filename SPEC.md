@@ -1,6 +1,6 @@
 **ephemeral relay network and gas tank: specification v0.1 (draft, unreviewed)**
 
-Status: draft for review, v0.2 (applies Sirius's decisions of 8.12.2026, section 11). The code runs on a local anvil and has a ready Sepolia deploy script and smoke test (docs/SEPOLIA_SMOKE.md exists only after a real Sepolia run). Nothing is deployed on mainnet. No independent security review has happened yet. Mainnet happens only after a security review and a separate, explicit go from Sirius.
+Status: draft for review, v0.2 (applies Sirius's decisions of 8.12.2026, section 11). Mainnet status (updated 13.12.2026): first deployed on Ethereum mainnet on 9.12.2026 and redeployed as v2 on 11.12.2026 (addresses in deployments/mainnet.json and README). eph-relay v2 is live on Ethereum mainnet since 13.12.2026, 21:19 CET: the timelocked GO_LIVE_ETH proposal executed on the v2 RelayerParams in tx 0xd10f39f3f441579d2d9a9db3ce2367dfc873438d315fba4835576adc2b798f34 (block 26623684), so ETH credits are live. EPH credits stay closed until at least 30 days after that and a separate timelocked vote opens them (section 6). Independent review is being scoped, not done yet. The Sepolia deploy script and smoke test are in docs/SEPOLIA_SMOKE.md.
 
 ---
 
@@ -62,6 +62,19 @@ Funds are never custodied. In every mode the tokens go from the stealth address 
 
 There is one withdrawal per transaction. The forwarder sets a transient storage flag (EIP-1153), and a second withdrawal in the same transaction reverts. Without this rule a relayer could batch two stealth addresses into one transaction. That would publish that one party handled both, which is exactly the link the user is avoiding.
 
+**4a. Withdrawal straight into a Privacy Pools deposit**
+
+A stealth address can be emptied into a 0xbow Privacy Pools deposit instead of a public recipient, in one relayed transaction. On Ethereum the Entrypoint is 0x6818809EefCe719E480a7526D76bD3e561526b46 (ERC1967 proxy). For ERC-20 assets the Entrypoint takes deposit(asset, value, precommitment). The relay pulls ERC-20 tokens only, so ETH pools are out of scope here. The USDC pool is 0xb419c2867aB3CBc78921660cB95150d95A94ce86, with a minimum deposit of 25 USDC and a vetting fee of 50 bps (assetConfig read on 8.12.2026).
+
+- The wallet picks a fresh note (nullifier, secret) and computes precommitment = Poseidon(nullifier, secret), as for any Privacy Pools deposit.
+- PrivacyPoolsSink (src/sinks, vendored from 7702-receive) maps params = abi.encode(precommitment, recovery) to a per-payment clone address by CREATE2. recovery is the stealth address itself, so no new public address is linked.
+- The stealth key signs a normal Withdrawal with recipient = sinkAddress(params). Nothing in the signed struct changes.
+- The relayer calls withdrawToSink(w, sig, pull, fee, sponsor, sink, params). The forwarder checks sink.sinkAddress(params) == w.recipient (else SinkMismatch), runs the normal withdrawal (fee, permit, 7702 or Permit2, one per transaction, replay record), then calls sink.settle(params, [token]). The clone approves the Entrypoint and deposits its whole balance under the precommitment. Sponsored withdrawals meter the deposit gas too.
+- A relayer cannot swap the note or the recovery address: other params give another clone address, and changing w.recipient breaks the stealth signature. If the deposit reverts (below minimum, reused precommitment, pool paused), the whole withdrawal reverts and the relayer is not paid, so the request can be retried.
+- Funds briefly sit at the clone inside the same transaction. The clone only ever deposits under its fixed precommitment, or pays out to recovery (refund and ragequit, recovery only). The forwarder still never holds a balance.
+
+What this hides and what it does not. The pool records the clone as depositor, not the stealth address, but the token transfer from the stealth address to the clone is public, so an observer sees "this stealth address went into Privacy Pools". The later pool withdrawal (with an ASP approved proof) is what breaks the link to the user's final address. The vetting fee and the ASP rules of 0xbow apply. Tested on a mainnet fork only (test/PrivacyPoolSink.fork.t.sol); the sinks are not deployed on mainnet.
+
 **5. Relayer registry, bond and slashing**
 
 Relayers register with a bond of at least MIN_BOND $EPH (default 1,000,000 EPH, about 0.1% of supply, the same number as the Discord holder threshold; decision 1). Every relayer posts the same bond, ephemeral's own relayer included. In phase 1 admission is closed: only relayers admitted through a timelocked governance action can register. Later ADMISSION_OPEN can be switched on by vote. Exiting has a delay, UNBOND_DELAY (default 7 days). During the delay the bond stays fully slashable. The code enforces that UNBOND_DELAY is longer than both the governance timelock and the longest claim path. So a relayer cannot leave before a fault against it can land.
@@ -75,8 +88,8 @@ A relayer makes promises in two forms:
 
 | Fault | Evidence | Who can trigger | Penalty (defaults) |
 |---|---|---|---|
-| Failure to relay a signed request | The relayer's signed Receipt, plus the forwarder's record that the withdrawal executed after relayBy + LATE_GRACE. Late execution by the relayer itself also counts. | Anyone, within CLAIM_WINDOW (default 1 day) after relayBy | LIVENESS_SLASH_BPS of MIN_BOND (2%, so 20,000 EPH). CLAIMANT_REWARD_BPS (10%) of that goes to the prover, the rest goes to the bounty pool (decision 2). Nothing is burned. |
-| Censorship against a published policy | challenge() posts the full signed withdrawal on-chain against relayer R. The registry checks R's policy (token offered, fee at least minFeeBps, deadline leaves the full window). The window is frozen at challenge time. Proof is the forwarder's record that it executed after challenge time + window + LATE_GRACE. | Anyone. Post from an address not linked to the stealth owner. | Same as above |
+| Failure to relay a signed request | The relayer's signed Receipt, plus the forwarder's record that the withdrawal executed after relayBy + LATE_GRACE. Late execution by the relayer itself also counts. Not slashable if the relayer proved with proveUnexecutable() that the stealth balance was below the amount at a time up to relayBy + LATE_GRACE (excusedAt). Clients must not accept a Receipt for a withdrawal that already has an excuse. | Anyone, within CLAIM_WINDOW (default 1 day) after relayBy | LIVENESS_SLASH_BPS of MIN_BOND (2%, so 20,000 EPH). CLAIMANT_REWARD_BPS (10%) of that goes to the prover, the rest goes to the bounty pool (decision 2). Nothing is burned. |
+| Censorship against a published policy | challenge() posts the full signed withdrawal on-chain against relayer R. The registry checks R's policy (token offered, fee at least minFeeBps, deadline leaves the full window). The window is frozen at challenge time. The withdrawal must be executable at challenge time: the stealth balance covers the amount and a dry run through StealthForwarder.probe (same signature, pull and exclusivity code as withdraw, always reverted) succeeds. During its window plus LATE_GRACE the relayer may call proveUnexecutable(): a balance below the amount, or a failed dry run of the exact posted (stealthSig, pull), rebuts the challenge. A failed dry run that used half or more of the available gas is inconclusive (ProbeGas). Proof is the forwarder's record that it executed after challenge time + window + LATE_GRACE. | Anyone. Post from an address not linked to the stealth owner. | Same as above |
 | Front-running | Not slashable, because it cannot hurt the user: the recipient and the fee cap are signed. Another relayer executing first only takes the fee, and the exclusive window covers the accepting relayer. | n/a | n/a |
 | Linking: batching stealth addresses | Prevented in code (one withdrawal per transaction). | n/a | n/a |
 | Linking: off-chain leaks (logging IPs, selling request data, publishing correlations) | Not provable on-chain. Evidence is published (hash on-chain as evidenceHash), then a timelocked EJECT proposal passes a holder vote. | Governance only | Ejection plus up to EVIDENCE_SLASH_MAX_BPS of the bond (default cap 50%). |
@@ -192,7 +205,8 @@ All of these live in RelayerParams. Each has hard bounds in code that no vote ca
 - the transient one-per-transaction flag;
 - the metering math;
 - the oracle clamp;
-- the registry's assumption that executions() is authoritative.
+- the registry's assumption that executions() is authoritative;
+- withdrawToSink: the sink address check before the pull, and the external settle call after it.
 
 **9. Phased roadmap**
 
@@ -237,6 +251,16 @@ Decided and applied in code, tests and this spec:
 
 Still open:
 
+0. Withdraw into Privacy Pools (section 4a): which sink deployment to use on mainnet, and whether the wallet should offer it before the ASP and vetting fee terms of 0xbow are reviewed.
+
 1. Which address is the mainnet bounty pool (for example a multisig), who controls it, and what it may be spent on. This needs counsel, because it changes how slashed tokens are viewed.
 2. Phase 1 governor: which multisig signers (Sirius plus who)?
 3. Legal: who confirms the relayer and tank classification in Estonia before phase 4?
+
+## RELAY-01 fix (included in the v2 contracts on mainnet)
+
+- challenge(): policy checks, then balance check, then dry run through StealthForwarder.probe. Garbage pulls, forged stealth signatures and unfunded stealth addresses are refused (NotExecutable).
+- proveUnexecutable(relayer, w, stealthSig, pull): rebuts an open challenge (balance short, or the posted pull fails) and excuses Receipts (balance short). Re-challenging after a rebuttal opens a fresh window.
+- isActive(): bond >= activeFloor() = MIN_BOND minus one liveness slash. register() still needs MIN_BOND, so one slash does not knock a MIN_BOND relayer out of the sponsored gas tank; a second fault before addBond() does.
+- Slashed EPH is never burned: claimant reward plus bountyPool, as before; comments now say so.
+- Known limit: a Receipt can only be excused by a short balance, since the Receipt does not bind the pull data. Binding a pull hash into Receipt v2 would close permit-revocation griefing on Receipts too.

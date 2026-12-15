@@ -1,7 +1,9 @@
 import {
   type Account,
+  decodeEventLog,
   type Address,
   type Chain,
+  encodeFunctionData,
   type Hex,
   type PublicClient,
   type Transport,
@@ -11,6 +13,7 @@ import {
 import { artifact } from "./abi.js";
 import { Mode, NO_SPONSOR, receiptTypes, type Pull, type Receipt, type Sponsor, type Withdrawal } from "./types.js";
 import { withdrawalDigest } from "./wallet.js";
+import { classifySignerCode, ecrecoverAllowed, RestrictedSignerError } from "./signerClass.js";
 
 const FWD = artifact("StealthForwarder.sol").abi;
 const REG = artifact("RelayerRegistry.sol").abi;
@@ -22,7 +25,16 @@ export type RelayRequest = {
   pull: Pull;
   authorization?: SignedAuthorization; // only for Mode.DELEGATE when the stealth address is not delegated yet
   sponsor?: Sponsor;
+  /** Set for a withdrawal into a sink (for example a Privacy Pools deposit, see pool.ts). Uses withdrawToSink. */
+  sink?: { address: Address; params: Hex };
 };
+
+export function call(req: RelayRequest, fee: bigint) {
+  const base = [req.withdrawal, req.stealthSig, req.pull, fee, req.sponsor ?? NO_SPONSOR] as const;
+  return req.sink
+    ? { functionName: "withdrawToSink", args: [...base, req.sink.address, req.sink.params] }
+    : { functionName: "withdraw", args: [...base] };
+}
 
 export type RelayerConfig = {
   forwarder: Address;
@@ -70,7 +82,16 @@ export class Relayer {
     const sponsored = !!req.sponsor && req.sponsor.integrator !== NO_SPONSOR.integrator;
     // EPH backed vouchers (payIn 1) pay at the rate locked at purchase. A relayer may decline them here.
     const fee = sponsored ? 0n : this.quoteFee(w);
-    return { fee, gas: await this.estimate(req, fee) };
+    // EIP-8151: a stealth account with contract code or an ECDSA-disabled delegation (0xef0101) cannot be verified by
+    // ecrecover on a chain that activated it. Before activation the simulation still succeeds, so only a failed
+    // simulation is turned into the clear error. The gas figure always comes from the simulation, never a constant.
+    const cls = classifySignerCode(await this.pub.getCode({ address: w.stealth }));
+    try {
+      return { fee, gas: await this.estimate(req, fee) };
+    } catch (e) {
+      if (!ecrecoverAllowed(cls)) throw new RestrictedSignerError(w.stealth, cls);
+      throw e;
+    }
   }
 
   /**
@@ -82,14 +103,24 @@ export class Relayer {
     const gas = await this.pub.estimateContractGas({
       address: this.cfg.forwarder,
       abi: FWD,
-      functionName: "withdraw",
-      args: [req.withdrawal, req.stealthSig, req.pull, fee, req.sponsor ?? NO_SPONSOR],
+      ...call(req, fee),
       account: this.wallet.account,
       authorizationList: req.authorization && req.pull.mode === Mode.DELEGATE ? [req.authorization] : undefined,
       maxFeePerGas: fees.maxFeePerGas,
       maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
     } as never);
     return (gas * 12n) / 10n;
+  }
+
+  /** Plain eth_call of the exact transaction `submit` would send. Throws on revert; nothing is broadcast. */
+  async simulate(req: RelayRequest, fee: bigint): Promise<void> {
+    const c = call(req, fee);
+    await this.pub.call({
+      to: this.cfg.forwarder,
+      account: this.wallet.account,
+      data: encodeFunctionData({ abi: FWD, functionName: c.functionName, args: c.args } as never),
+      authorizationList: req.authorization && req.pull.mode === Mode.DELEGATE ? [req.authorization] : undefined,
+    } as never);
   }
 
   /** Signs a Receipt: a promise, backed by the bond, to execute by relayBy. */
@@ -113,17 +144,51 @@ export class Relayer {
     return this.wallet.writeContract({
       address: this.cfg.forwarder,
       abi: FWD,
-      functionName: "withdraw",
-      args: [w, req.stealthSig, req.pull, fee, req.sponsor ?? NO_SPONSOR],
+      ...call(req, fee),
       gas,
       authorizationList: req.authorization && req.pull.mode === Mode.DELEGATE ? [req.authorization] : undefined,
     } as never);
+  }
+
+  /**
+   * V1-REL-01 hardening (pattern from the 0xbow relayer fix, privacy-pools-core PR 142): waitForTransactionReceipt
+   * returns reverted receipts normally, so the caller must never treat "mined" as "executed". Returns the receipt
+   * status, whether our forwarder emitted Withdrawn for this exact digest, and the token fee that reached us.
+   */
+  async confirm(txHash: Hex, req: RelayRequest, timeoutMs = 90_000): Promise<{ status: "success" | "reverted"; executed: boolean; feeReceived: bigint }> {
+    const rc = await this.pub.waitForTransactionReceipt({ hash: txHash, timeout: timeoutMs });
+    return outcomeFromLogs(rc.status, rc.logs, { forwarder: this.cfg.forwarder, digest: this.digest(req.withdrawal), token: req.withdrawal.token, relayer: this.address });
+  }
+
+  /**
+   * RELAY-01: when a challenged or receipted withdrawal fails to execute (stealth drained, pull revoked), post the
+   * rebuttal before the window ends so the bond cannot be slashed later. Simulates first: if the registry still
+   * sees the withdrawal as executable this throws StillExecutable and nothing is sent; execute it instead.
+   * For a challenge, pass the exact stealthSig and pull from the Challenged event.
+   */
+  async proveUnexecutable(req: RelayRequest): Promise<Hex> {
+    const args = [this.address, req.withdrawal, req.stealthSig, req.pull] as const;
+    const { request } = await this.pub.simulateContract({
+      address: this.cfg.registry,
+      abi: REG,
+      functionName: "proveUnexecutable",
+      args,
+      account: this.wallet.account,
+    } as never);
+    return this.wallet.writeContract(request as never);
   }
 
   async register(eph: Address, bond: bigint, metaHash: Hex) {
     const erc20 = [{ type: "function", name: "approve", stateMutability: "nonpayable", inputs: [{ type: "address" }, { type: "uint256" }], outputs: [{ type: "bool" }] }] as const;
     const h1 = await this.wallet.writeContract({ address: eph, abi: erc20, functionName: "approve", args: [this.cfg.registry, bond] } as never);
     await this.pub.waitForTransactionReceipt({ hash: h1 });
+    // Public RPCs sit behind load balancers: wait until the node we simulate on also sees the allowance.
+    const allowanceAbi = [{ type: "function", name: "allowance", stateMutability: "view", inputs: [{ type: "address" }, { type: "address" }], outputs: [{ type: "uint256" }] }] as const;
+    for (let i = 0; i < 15; i++) {
+      const a = (await this.pub.readContract({ address: eph, abi: allowanceAbi, functionName: "allowance", args: [this.address, this.cfg.registry] } as never)) as bigint;
+      if (a >= bond) break;
+      await new Promise((r) => setTimeout(r, 2000));
+    }
     const h2 = await this.wallet.writeContract({ address: this.cfg.registry, abi: REG, functionName: "register", args: [bond, this.address, metaHash] } as never);
     return this.pub.waitForTransactionReceipt({ hash: h2 });
   }
@@ -131,4 +196,36 @@ export class Relayer {
   async claimTank() {
     return this.wallet.writeContract({ address: this.cfg.tank, abi: TANK, functionName: "claim", args: [] } as never);
   }
+}
+
+const TRANSFER = [{ type: "event", name: "Transfer", inputs: [{ name: "from", type: "address", indexed: true }, { name: "to", type: "address", indexed: true }, { name: "value", type: "uint256", indexed: false }] }] as const;
+
+/** Pure part of Relayer.confirm, exported for tests. */
+export function outcomeFromLogs(
+  status: "success" | "reverted",
+  logs: readonly { address: Address; topics: readonly Hex[]; data: Hex }[],
+  want: { forwarder: Address; digest: Hex; token: Address; relayer: Address },
+): { status: "success" | "reverted"; executed: boolean; feeReceived: bigint } {
+  if (status !== "success") return { status, executed: false, feeReceived: 0n };
+  const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  let executed = false;
+  let feeReceived = 0n;
+  for (const l of logs) {
+    if (eq(l.address, want.forwarder)) {
+      try {
+        const ev = decodeEventLog({ abi: FWD, data: l.data, topics: l.topics as [Hex, ...Hex[]] }) as unknown as { eventName: string; args: Record<string, unknown> };
+        if (ev.eventName === "Withdrawn" && eq(String(ev.args.withdrawal), want.digest)) executed = true;
+      } catch {
+        /* other forwarder event */
+      }
+    } else if (eq(l.address, want.token)) {
+      try {
+        const ev = decodeEventLog({ abi: TRANSFER, data: l.data, topics: l.topics as [Hex, ...Hex[]] });
+        if (ev.eventName === "Transfer" && eq(ev.args.to, want.relayer)) feeReceived += ev.args.value;
+      } catch {
+        /* not a Transfer */
+      }
+    }
+  }
+  return { status, executed, feeReceived };
 }

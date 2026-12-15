@@ -124,7 +124,7 @@ contract GasTankInvariant is Test {
 
     function setUp() public {
         vm.warp(1_765_000_000);
-        RelayerParams params = new RelayerParams(address(this), address(0xB0B), 2 days, 30 days);
+        RelayerParams params = new RelayerParams(address(this), address(0xB0B), 2 days, 30 days, false);
         bytes32 live = params.queue(RelayerParams.Kind.GO_LIVE_ETH, 0, address(0), 0, 0);
         vm.warp(block.timestamp + 2 days);
         params.execute(live);

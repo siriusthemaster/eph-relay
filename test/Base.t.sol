@@ -56,7 +56,7 @@ abstract contract Base is Test {
         noret = new NoReturnToken();
         permit2 = deployCode("Permit2.sol:Permit2");
 
-        params = new RelayerParams(gov, bountyPool, 2 days, 30 days);
+        params = new RelayerParams(gov, bountyPool, 2 days, 30 days, false);
         fwd = new StealthForwarder(params, ISignatureTransfer(permit2));
         registry = new RelayerRegistry(address(eph), params, fwd);
         spot = new MockSpot();
@@ -65,6 +65,7 @@ abstract contract Base is Test {
         tank = new GasTank(address(eph), params, address(fwd), ITwap(address(oracle)));
         fwd.wire(IRegistryView(address(registry)), IGasTank(address(tank)));
         params.wire(address(registry));
+        params.wireTank(address(tank));
         delegate = new StealthDelegate(address(fwd));
 
         vm.startPrank(launcher);

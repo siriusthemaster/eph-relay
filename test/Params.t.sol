@@ -109,27 +109,90 @@ contract ParamsTest is Base {
         assertFalse(params.admitted(relayer));
     }
 
+    // ---- admitInitial: launch-day admission by the deployer, before wire() only
+
+    function _fresh() internal returns (RelayerParams p) {
+        p = new RelayerParams(gov, bountyPool, 2 days, 30 days, false); // this test contract is the deployer
+    }
+
+    function test_admitInitial_admitsBeforeWire_andRegisterWorksAtOnce() public {
+        RelayerParams p = _fresh();
+        address[] memory a = new address[](2);
+        a[0] = relayer;
+        a[1] = relayer2;
+        p.admitInitial(a);
+        assertTrue(p.admitted(relayer));
+        assertTrue(p.admitted(relayer2));
+        assertEq(p.get(RelayerParams.Param.ADMISSION_OPEN), 0); // admission stays closed for everyone else
+        assertFalse(p.admitted(address(0xBAD)));
+    }
+
+    function test_admitInitial_closedAfterWire() public {
+        RelayerParams p = _fresh();
+        p.wire(address(0x1234));
+        address[] memory a = new address[](1);
+        a[0] = relayer;
+        vm.expectRevert(RelayerParams.AlreadyClosed.selector);
+        p.admitInitial(a);
+    }
+
+    function test_admitInitial_onlyDeployer_notGovernor() public {
+        RelayerParams p = _fresh();
+        address[] memory a = new address[](1);
+        a[0] = relayer;
+        vm.prank(gov);
+        vm.expectRevert(RelayerParams.AlreadyWired.selector);
+        p.admitInitial(a);
+        vm.prank(address(0xBAD));
+        vm.expectRevert(RelayerParams.AlreadyWired.selector);
+        p.admitInitial(a);
+    }
+
+    function test_admitInitial_limitsAndZero() public {
+        RelayerParams p = _fresh();
+        address[] memory six = new address[](6);
+        for (uint256 i = 0; i < 6; i++) six[i] = address(uint160(0x1000 + i));
+        vm.expectRevert(RelayerParams.TooMany.selector);
+        p.admitInitial(six);
+        address[] memory z = new address[](1);
+        vm.expectRevert(RelayerParams.BadTarget.selector);
+        p.admitInitial(z);
+    }
+
+    function test_admitInitial_governorCanStillRevokeThroughTimelock() public {
+        RelayerParams p = _fresh();
+        address[] memory a = new address[](1);
+        a[0] = relayer;
+        p.admitInitial(a);
+        p.wire(address(registry));
+        vm.prank(gov);
+        bytes32 id = p.queue(RelayerParams.Kind.ADMIT, 0, relayer, 0, 0);
+        _skip(2 days);
+        p.execute(id);
+        assertFalse(p.admitted(relayer));
+    }
+
     function test_constructor_rejectsZeroPoolAndGovernor() public {
         vm.expectRevert(RelayerParams.BadTarget.selector);
-        new RelayerParams(gov, address(0), 2 days, 30 days);
+        new RelayerParams(gov, address(0), 2 days, 30 days, false);
         vm.expectRevert(RelayerParams.BadTarget.selector);
-        new RelayerParams(address(0), bountyPool, 2 days, 30 days);
+        new RelayerParams(address(0), bountyPool, 2 days, 30 days, false);
     }
 
     function test_mainnet_cannotDeployWithWeakGates() public {
         vm.chainId(1);
         vm.expectRevert(RelayerParams.WeakMainnetConfig.selector);
-        new RelayerParams(gov, bountyPool, 1 hours, 30 days);
+        new RelayerParams(gov, bountyPool, 1 hours, 30 days, false);
         vm.expectRevert(RelayerParams.WeakMainnetConfig.selector);
-        new RelayerParams(gov, bountyPool, 2 days, 7 days);
-        RelayerParams ok = new RelayerParams(gov, bountyPool, 2 days, 30 days);
+        new RelayerParams(gov, bountyPool, 2 days, 7 days, false);
+        RelayerParams ok = new RelayerParams(gov, bountyPool, 2 days, 30 days, false);
         assertEq(ok.ephCreditDelay(), 30 days);
         assertEq(ok.minTimelock(), 2 days);
     }
 
     function test_testnetProfile_shortGates() public {
         vm.chainId(11155111);
-        RelayerParams t = new RelayerParams(gov, bountyPool, 60, 180);
+        RelayerParams t = new RelayerParams(gov, bountyPool, 60, 180, false);
         assertEq(t.get(RelayerParams.Param.TIMELOCK_DELAY), 60);
         (uint256 lo,) = t.bounds(uint8(RelayerParams.Param.TIMELOCK_DELAY));
         assertEq(lo, 60);

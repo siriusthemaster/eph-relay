@@ -7,3 +7,7 @@ client/dist/
 *.key
 .env*
 deployments/local*.json
+.env.mainnet-kit
+deployments/mainnet-dryrun.json
+deployments/mainnet-fork.json
+!.env.example

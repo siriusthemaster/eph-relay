@@ -267,7 +267,7 @@ contract GasTankTest is Base {
     }
 
     function test_ephCredits_cannotQueueEnableBeforeEthLive() public {
-        RelayerParams fresh = new RelayerParams(gov, bountyPool, 2 days, 30 days);
+        RelayerParams fresh = new RelayerParams(gov, bountyPool, 2 days, 30 days, false);
         vm.prank(gov);
         vm.expectRevert(RelayerParams.EthNotLive.selector);
         fresh.queue(RelayerParams.Kind.SET_EPH_CREDITS, 0, address(0), 1, 0);
@@ -293,7 +293,7 @@ contract GasTankTest is Base {
     }
 
     function test_ethCredits_depositBeforeGoLiveReverts() public {
-        RelayerParams p2 = new RelayerParams(gov, bountyPool, 2 days, 30 days);
+        RelayerParams p2 = new RelayerParams(gov, bountyPool, 2 days, 30 days, false);
         GasTank t2 = new GasTank(address(eph), p2, address(fwd), tank.oracle());
         vm.prank(integrator);
         vm.expectRevert(GasTank.EthCreditsNotLive.selector);

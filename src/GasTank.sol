@@ -42,7 +42,8 @@ contract GasTank is EIP712 {
     address public immutable eph;
     RelayerParams public immutable params;
     address public immutable forwarder;
-    ITwap public immutable oracle;
+    /// @notice Price source for EPH credit purchases. Replaceable only through the RelayerParams timelock (SET_ORACLE).
+    ITwap public oracle;
 
     mapping(address => Account) public accounts;
     mapping(address => uint256) public owedEth;
@@ -58,6 +59,7 @@ contract GasTank is EIP712 {
     event RefundRequested(address indexed integrator, uint64 at);
     event Refunded(address indexed integrator, uint256 eth, uint256 eph);
     event Claimed(address indexed relayer, uint256 eth, uint256 eph);
+    event OracleSet(address indexed oracle);
 
     error OnlyForwarder();
     error BadVoucher();
@@ -71,6 +73,7 @@ contract GasTank is EIP712 {
     error EthSendFailed();
     error EthCreditsNotLive();
     error EphCreditsClosed();
+    error OnlyParams();
 
     constructor(address eph_, RelayerParams params_, address forwarder_, ITwap oracle_)
         EIP712("ephemeral GasTank", "1")
@@ -79,6 +82,13 @@ contract GasTank is EIP712 {
         params = params_;
         forwarder = forwarder_;
         oracle = oracle_;
+    }
+
+    /// @notice Called by RelayerParams when a timelocked SET_ORACLE proposal executes. Nobody else can call it.
+    function setOracle(ITwap oracle_) external {
+        if (msg.sender != address(params)) revert OnlyParams();
+        oracle = oracle_;
+        emit OracleSet(address(oracle_));
     }
 
     // ------------------------------------------------------------------ integrators
