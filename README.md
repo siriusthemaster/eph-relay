@@ -7,6 +7,7 @@ Relayer network and gas tank for ephemeral stealth withdrawals. eph-relay v2 is 
 A stealth address that received tokens but no ETH has no gas to move them. With eph-relay it can withdraw those tokens with zero ETH on the address: the stealth key signs the withdrawal once, off chain, and a bonded relayer submits it and pays the gas. No funding transaction is needed, so nothing links the stealth address back to the user's main wallet. The forwarder never holds user funds.
 
 - Integration guide (one day): https://eph.money/docs/one-day-integration
+- What a relayer sees, keeps and logs (from the server code): [docs/WHAT-A-RELAYER-SEES.md](docs/WHAT-A-RELAYER-SEES.md)
 - Contracts: StealthForwarder `0x73eae173b01a24A0666c2d184Ac6f2B50D539631` executes signed withdrawals; RelayerRegistry `0x75925D79Dcbeda7549d8b22655a643ea0c079464` holds relayer bonds, receipts and slashing; GasTank `0x6aBd155D1a2A1c2f366DeeA71019c143c23Ca7A3` holds prepaid gas credits for sponsored withdrawals; RelayerParams `0xA6A91780E87931BE12a1bc714800C9223e71F560` holds governed parameters. The full verified list is in Deployments below and in deployments/mainnet.json.
 - Client: `client/` has viem wallet helpers that build and sign withdrawals, and a minimal relayer.
 
