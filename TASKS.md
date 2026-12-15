@@ -30,7 +30,7 @@ Required checks for every task: `git submodule update --init --recursive`, `forg
 
 ## T3: Update the README forge test count
 
-- Status: open
+- Status: done (already satisfied on `mainnet-kit`: README says 183, matching CI on 2ad7c10; noted in PR #16)
 - Why: README says "forge test runs 169 tests (checked 10 Dec 2026)". On `mainnet-kit` on 13 Dec 2026, `forge test` reports 174 passed, 0 failed, 3 skipped (177 total).
 - Do: update the sentence with the current count and date.
 - Acceptance criteria:
@@ -60,7 +60,7 @@ Required checks for every task: `git submodule update --init --recursive`, `forg
 
 ## T6: Foundry invariant tests for RelayerRegistry bond accounting and the challenge and slash state machine
 
-- Status: open
+- Status: in progress (PR #16)
 - Why: `test/GasTank.invariant.t.sol` pins the GasTank, but `RelayerRegistry` (register, addBond, requestExit, withdrawBond, slashLate, challenge, proveUnexecutable, slashCensored, governanceSlash) has only example tests (`test/Registry.t.sol`, `test/Relay01Fix.t.sol`). A third-party review of the contracts is about to start, so the accounting should be pinned by invariants first.
 - Do: add `test/Registry.invariant.t.sol` (handler-based, same style as `GasTank.invariant.t.sol`, reuse `test/Base.t.sol` and `test/mocks/Mocks.sol`). The handler drives 2 to 3 relayers and a few watchers through register, addBond, requestExit, withdrawBond, slashLate, challenge, proveUnexecutable, slashCensored with bounded random inputs and time warps. Invariants to pin (verify each against the code first and say in the PR which ones you dropped and why):
   1. EPH balance of the registry equals the sum of all relayer bonds (no bond is created or lost outside register, addBond, withdrawBond and slashes).
