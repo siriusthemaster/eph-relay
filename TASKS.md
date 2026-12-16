@@ -9,7 +9,7 @@ Required checks for every task: `git submodule update --init --recursive`, `forg
 
 ## T1: Unit tests for the client relayer fee floor and expiry checks
 
-- Status: open
+- Status: in progress (PR #13)
 - Why: `client/src/relayer.ts` `quoteFee` throws when the user's signed `maxFee` is below the relayer's floor, and `validate` throws "expired" when `nowSec > deadline`. Neither path has a client test: `client/test/unit.test.ts` covers signing, delays and signer classes only (12 client tests).
 - Do: add `client/test/relayer.test.ts`. Test `quoteFee` directly (below floor throws, equal to floor passes, above floor returns the floor fee). For `validate`, use a stub `PublicClient` whose `getCode` returns `0x` and whose gas estimation throws, or restructure nothing and test only the pure parts if a stub is not practical; explain the choice in the PR.
 - Acceptance criteria:
