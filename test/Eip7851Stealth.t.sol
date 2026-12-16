@@ -131,7 +131,7 @@ contract Eip7851StealthTest is Base {
     function setUp() public override {
         super.setUp();
         params = new RelayerParams(gov, bountyPool, 2 days, 30 days, false);
-        h = new Eip8151VouchForwarder(params, ISignatureTransfer(permit2), 3100);
+        h = new Eip8151VouchForwarder(params, ISignatureTransfer(permit2), 2900);
         fwd = h;
         registry = new RelayerRegistry(address(eph), params, fwd);
         tank = new GasTank(address(eph), params, address(fwd), ITwap(address(oracle)));
