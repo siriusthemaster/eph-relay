@@ -72,7 +72,7 @@ npx tsx --test test/*.test.ts
 npx tsx scripts/e2e-anvil.ts
 ```
 
-forge test runs 183 tests (checked 13 Dec 2026), including 3 invariant properties. 3 more mainnet fork tests are skipped unless MAINNET_FORK_RPC_URL is set. The client tests check signing. The e2e script does a full local run on anvil (Prague rules) and writes docs/GAS.md.
+forge test runs 235 tests (checked 16 Dec 2026), including 8 invariant properties. 3 more mainnet fork tests are skipped unless MAINNET_FORK_RPC_URL is set. The client has 66 tests (checked 16 Dec 2026); they need the forge build output, two of them start a local anvil, none needs a public network. They cover signing, fees and expiry, the relay server with its strict routing, and the challenge watcher. The e2e script does a full local run on anvil (Prague rules) and writes docs/GAS.md.
 
 The end-to-end script starts its own anvil and generates fresh keys for every actor. It reads no keystore and touches no public network.
 
