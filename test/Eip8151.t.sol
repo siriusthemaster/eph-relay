@@ -13,11 +13,12 @@ import {ISignatureTransfer} from "../src/interfaces/IExternal.sol";
 
 /// @notice Forge cannot override the ecrecover precompile (vm.etch refuses precompile addresses), so this harness
 ///         emulates EIP-8151 at the single point where the forwarder verifies the stealth signature:
-///         real recovery, then the code-check fee (3,100 gas cold, 200 gas warm on top of today's 3,000), then the
+///         real recovery, then the net EIP-8151 extra over today's 3,000 (spec after EIPs PR 12854: base 2,800 plus the
+///         3,100 cold or 200 warm code check, so 5,900 cold and 3,000 warm: +2,900 cold, +0 warm), then the
 ///         rejection of any recovered account whose raw code is not empty or exactly 0xef0100 plus 20 bytes.
 ///         Production code goes through the very same _recoverStealth hook with the real precompile.
 contract Eip8151Forwarder is StealthForwarder {
-    uint256 public immutable codeCheckGas; // EIP-8151 cold: 3,000 account access plus the 100 code-query fee
+    uint256 public immutable codeCheckGas; // gas burned on top of the native 3,000: 2,900 cold, 0 warm after PR 12854
 
     constructor(RelayerParams p, ISignatureTransfer p2, uint256 codeCheckGas_) StealthForwarder(p, p2) {
         codeCheckGas = codeCheckGas_;
@@ -72,7 +73,7 @@ contract Eip8151Test is Base {
 
     function setUp() public override {
         super.setUp();
-        _deployStack(true, 3100);
+        _deployStack(true, 2900);
     }
 
     function _plain(uint256 amount) internal view returns (StealthForwarder.Withdrawal memory w, bytes memory sig, bytes32 d) {
@@ -182,8 +183,8 @@ contract Eip8151Test is Base {
         uint256 baseline = tank.owedEth(relayer);
         vm.revertToState(snap);
 
-        // Same withdrawal with the EIP-8151 code-check fee (3,100 gas cold) on the signature check.
-        _deployStack(true, 3100);
+        // Same withdrawal with the EIP-8151 cold price (5,900, so +2,900 over today) on the signature check.
+        _deployStack(true, 2900);
         vm.prank(integrator);
         tank.depositEth{value: 1 ether}(integrator);
         vm.etch(stealth, abi.encodePacked(hex"ef0100", address(delegate)));
@@ -195,8 +196,8 @@ contract Eip8151Test is Base {
 
         uint256 extraGas = (repriced - baseline) / 10 gwei;
         emit log_named_uint("extra gas charged to the sponsor after repricing", extraGas);
-        assertGe(extraGas, 3_100, "metering must absorb the higher ecrecover cost");
-        assertLe(extraGas, 3_300, "and not much more");
+        assertGe(extraGas, 2_900, "metering must absorb the higher ecrecover cost");
+        assertLe(extraGas, 3_100, "and not much more");
     }
 
     function test_withdraw_doesNotDependOnAFixedGasAllowance() public {
