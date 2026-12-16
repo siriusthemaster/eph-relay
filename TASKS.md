@@ -77,7 +77,7 @@ Required checks for every task: `git submodule update --init --recursive`, `forg
 
 ## T7: Fuzz tests for StealthForwarder withdrawal rules (fee cap, time window, exclusivity, replay, digest binding)
 
-- Status: open
+- Status: in progress (PR #19)
 - Why: `test/Forwarder.t.sol` has example tests only. The rules in `_withdraw` (fee <= maxFee and fee * 10000 <= amount * MAX_FEE_BPS, notBefore and deadline, exclusiveRelayer until exclusiveUntil, one execution per digest, one withdrawal per transaction) and `hashWithdrawal` (every field and the chain and contract bound into the digest) should hold for all inputs, not just the examples.
 - Do: add `test/Forwarder.fuzz.t.sol` on `test/Base.t.sol`. Fuzz tests (default `forge test` runs, 256 fuzz runs is fine):
   1. fee above maxFee or above the MAX_FEE_BPS share always reverts with FeeTooHigh; a fee at the exact bound passes.
