@@ -4,5 +4,11 @@
       "name": "v1.17.0",
       "rev": "f3dae6e6ee381f25eb6a246f7da9b85c91a68219"
     }
+  },
+  "lib/permit2": {
+    "rev": "a9f1e5cd88aa4899b027861837498353857a1f50"
+  },
+  "lib/solmate": {
+    "rev": "89365b880c4f3c786bdd453d4b8e8fe410344a69"
   }
 }
