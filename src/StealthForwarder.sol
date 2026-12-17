@@ -134,6 +134,8 @@ contract StealthForwarder is EIP712 {
     error AlreadyRevoked();
     error RevocationExpired();
     error BadRevocation();
+    /// @dev revoke(): `withdrawal` is not hashWithdrawal(w).
+    error RevocationMismatch();
 
     constructor(RelayerParams params_, ISignatureTransfer permit2_) EIP712("ephemeral StealthForwarder", "1") {
         params = params_;
@@ -178,27 +180,31 @@ contract StealthForwarder is EIP712 {
         _meter(sp, digest, gasStart);
     }
 
-    /// @notice PROPOSAL, NOT DEPLOYED. Revoke a signed withdrawal before it runs. The stealth key signs
+    /// @notice PROPOSAL, NOT DEPLOYED. Revoke a signed withdrawal before it runs. The caller passes the full
+    ///         withdrawal `w` and its digest `withdrawal`; the digest must equal hashWithdrawal(w), so the
+    ///         stealth address is the one inside the signed withdrawal and cannot be chosen by the caller.
+    ///         The stealth key signs
     ///         Revocation(stealth, withdrawal, deadline) under this contract's EIP-712 domain. Anyone may submit
     ///         it, so the stealth address needs no ETH. The digest is marked revoked, not executed, so
     ///         executedAt stays 0 and the registry logic that reads executedAt does not mistake a revocation for
     ///         an execution. A later withdraw, withdrawToSink or probe of the same digest reverts with
     ///         RevokedWithdrawal. Revoking an executed withdrawal reverts with AlreadyExecuted.
-    function revoke(address stealth, bytes32 withdrawal, uint64 deadline, bytes calldata stealthSig) external {
+    function revoke(Withdrawal calldata w, bytes32 withdrawal, uint64 deadline, bytes calldata stealthSig) external {
         if (block.timestamp > deadline) revert RevocationExpired();
+        if (hashWithdrawal(w) != withdrawal) revert RevocationMismatch();
         if (executions[withdrawal].at != 0) revert AlreadyExecuted();
         if (revokedAt[withdrawal] != 0) revert AlreadyRevoked();
-        bytes32 digest = hashRevocation(stealth, withdrawal, deadline);
+        bytes32 digest = hashRevocation(w.stealth, withdrawal, deadline);
         address signer = _recoverStealth(digest, stealthSig);
-        if (signer != stealth) {
+        if (signer != w.stealth) {
             if (signer == address(0)) {
-                if (_isRestrictedCode(stealth)) revert SignerCodeRestricted(stealth);
+                if (_isRestrictedCode(w.stealth)) revert SignerCodeRestricted(w.stealth);
                 revert ECDSA.BadSignature();
             }
             revert BadSigner();
         }
         revokedAt[withdrawal] = uint64(block.timestamp);
-        emit Revoked(withdrawal, stealth, msg.sender);
+        emit Revoked(withdrawal, w.stealth, msg.sender);
     }
 
     /// @notice PROPOSAL, NOT DEPLOYED. EIP-712 digest the stealth key signs to revoke `withdrawal`.

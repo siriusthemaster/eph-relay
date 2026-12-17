@@ -8,9 +8,10 @@ This note follows the checklist pass in docs/PQEXECUTOR-V2-CHECKLIST.md, which f
 
 Today the stealth owner can only make a signed withdrawal unexecutable by moving the tokens out, revoking the permit or the EIP-7702 delegation, or waiting for the deadline.
 
-Proposal: `revoke(address stealth, bytes32 withdrawal, uint64 deadline, bytes stealthSig)`.
+Proposal: `revoke(Withdrawal w, bytes32 withdrawal, uint64 deadline, bytes stealthSig)`.
 
-- The stealth key signs `Revocation(address stealth, bytes32 withdrawal, uint64 deadline)` under the forwarder's EIP-712 domain. The domain binds the chain and this contract, and the distinct type string keeps a revocation from being read as a withdrawal.
+- The caller passes the full withdrawal `w`. `withdrawal` must equal `hashWithdrawal(w)`, otherwise the call reverts with `RevocationMismatch`. The stealth address used for the signature check and the event is `w.stealth`, so the caller cannot pick another address. Without this check any key could revoke any digest by naming its own address as `stealth` (fixed on this branch).
+- The stealth key signs `Revocation(address stealth, bytes32 withdrawal, uint64 deadline)` under the forwarder's EIP-712 domain, with `stealth` equal to `w.stealth`. The type string is unchanged. The domain binds the chain and this contract, and the distinct type string keeps a revocation from being read as a withdrawal.
 - Anyone can submit the signed revocation, so the stealth address needs no ETH.
 - The revocation carries a signed deadline, as cancels do in PQExecutor v2.
 - The digest is written to `revokedAt`, not to `executions`. `executedAt` stays 0, so registry code that reads `executedAt` does not mistake a revocation for an execution.
@@ -25,4 +26,4 @@ Limits:
 
 ## Tests
 
-`test/ProposalRevoke.t.sol`: 9 tests for the revoke function, including the two registry challenge cases.
+`test/ProposalRevoke.t.sol`: 17 tests for the revoke function, including the two registry challenge cases.
