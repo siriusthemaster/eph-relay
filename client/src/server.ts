@@ -93,9 +93,11 @@ export class RelayServer {
   private hits = new Map<string, number[]>();
   private seen = new Map<string, number>(); // withdrawal digest and stealth+nonce key -> unix ms, dedupe
   /**
-   * In-flight lock on (chainId, stealth, nonce), taken before the first await. The forwarder accepts each
-   * (stealth, nonce) once, so this is our nullifier: two concurrent requests for the same nonce (even with a
-   * different fee cap or deadline, so a different digest) can never both reach validate, receipt and submit.
+   * In-flight lock on (chainId, stealth, nonce), taken before the first await. This is a server side rule only:
+   * the forwarder's replay guard is per withdrawal digest, and nonce is a free salt in the signed struct, so two
+   * signed withdrawals with the same (stealth, nonce) but a different fee cap or deadline can both execute on chain.
+   * This server still treats (stealth, nonce) as one request: two concurrent requests for the same nonce can never
+   * both reach validate, receipt and submit.
    */
   private inflight = new Set<string>();
   private chain: Promise<any> = Promise.resolve(); // serialises live sends (one nonce at a time)
