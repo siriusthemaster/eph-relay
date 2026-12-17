@@ -27,6 +27,14 @@ Independent review is being scoped, not done yet. Please report security issues 
 - SPEC.md: design, slashing, governance, threat model, roadmap
 - docs/GAS.md: gas table from a local anvil run
 
+**Try to break it**
+
+The relay contracts are live on Ethereum mainnet and the independent review is not done yet, so outside eyes help. Look for a way to take tokens from a stealth address or ETH from the gas tank, to replay or change a signed withdrawal, to slash an honest relayer, or to get around the timelock.
+
+Send security reports privately to devs@ephemeral.money, as described under Security / disclosure above, and do not open a public issue for them. Please test on a local anvil fork of mainnet or on Sepolia, never against other people's funds.
+
+The only thing offered for a report is public credit: once the fix is public, a confirmed report is credited under the name or handle you choose, or left unnamed if you prefer.
+
 **Mainnet deployment (v2, 11 Dec 2026, blocks 26608649-26608663; replaces the 9 Dec 2026 v1 deployment)**
 
 v2 deployed on Ethereum mainnet on 11 Dec 2026 from deployer 0x776AC9f9dc302ca31f5bfb174F0B4B811c1683eC. Addresses are in deployments/mainnet.json and in the table below.
