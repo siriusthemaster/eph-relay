@@ -45,7 +45,7 @@ contract WithdrawalNegativesTest is Base {
     /// @dev Base deploys a wired forwarder and token at nonce-derived addresses. This suite only needs the no-sponsor
     ///      withdraw path, which reads neither registry nor tank, so it runs on its own forwarder (same params and
     ///      Permit2) and token at fixed addresses. Base's instances stay deployed and unused here.
-    function setUp() public override {
+    function setUp() public virtual override {
         super.setUp();
         vm.warp(FIXED_NOW);
         vm.chainId(FIXED_CHAIN);
