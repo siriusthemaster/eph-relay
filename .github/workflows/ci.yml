@@ -53,3 +53,46 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+
+  # A fresh clone as a contributor gets it: no forge build before the client tests.
+  # npm test must build the Foundry artifacts itself (client/scripts/ensure-artifacts.ts,
+  # the pretest step) and leave the tree clean.
+  client-fresh-clone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: No Foundry output before the tests
+        working-directory: .
+        run: |
+          if [ -e out ] || [ -e cache ]; then echo "out/ or cache/ exists before npm test"; exit 1; fi
+      - run: npm ci
+      - name: Without forge, npm test stops with the build hint
+        run: |
+          set +e
+          out=$(env -u FORGE HOME=/nonexistent PATH="$(dirname "$(command -v node)"):/usr/bin:/bin" npm test 2>&1)
+          code=$?
+          set -e
+          echo "$out" | tail -n 8
+          [ "$code" -ne 0 ] || { echo "npm test passed without forge"; exit 1; }
+          echo "$out" | grep -q "forge build" || { echo "build hint missing"; exit 1; }
+          [ ! -e ../out ] || { echo "out/ created without forge"; exit 1; }
+      - name: npm test builds the artifacts itself and passes
+        run: npm test
+      - name: Artifacts exist after npm test
+        working-directory: .
+        run: test -f out/StealthForwarder.sol/StealthForwarder.json
+      - name: Tree is clean after npm ci and npm test
+        working-directory: .
+        run: |
+          git status --porcelain
+          test -z "$(git status --porcelain)"
