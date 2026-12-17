@@ -32,7 +32,7 @@ Run the server and the watcher from `client/`, side by side, with the same relay
 
 ## 2. Environment variables
 
-`client/.env.example` lists the server settings. Copy it to `client/.env`, fill in your own values and load it
+`client/.env.example` lists the server and watcher settings. Copy it to `client/.env`, fill in your own values and load it
 with `set -a; . ./.env; set +a` before `npm run serve` (this is the instruction at the top of
 `client/.env.example`). Never commit `.env`.
 
@@ -72,13 +72,15 @@ Optional (default in brackets, from `client/scripts/serve.ts` and `DEFAULTS` in 
 | `ALLOW_MAINNET` | Guard for chain id 1. Not covered by this guide. |
 
 `client/scripts/serve.ts` also reads `CONFIRM_TIMEOUT_SEC` [`90`]: how long a live relay waits for the mined
-receipt before it answers. It is not listed in `client/.env.example`.
+receipt before it answers.
 
 ### Challenge watcher (`client/scripts/watch-challenges.ts`)
 
 The watcher reads `RPC_URL`, `FORWARDER`, `REGISTRY`, `TANK`, `RELAYER_PRIVATE_KEY`, `MIN_FEE_BPS`, `MAX_GAS`,
 `MAX_FEE_GWEI` and `ALLOW_MAINNET` with the same meaning as above (its `MAX_GAS` default is `2000000`, the gas
-limit cap for a rebuttal transaction). It also reads these names, which are not in `client/.env.example`:
+limit cap for a rebuttal transaction; when the watcher shares `client/.env` with the server, the server's
+`MAX_GAS=1500000` line applies to it too). It also reads these names, listed in the watcher block of
+`client/.env.example`:
 
 | name | meaning |
 |---|---|
@@ -117,7 +119,7 @@ Node HTTP timeouts are fixed in `RelayServer.listen`: request 15 s, headers 10 s
 ```bash
 cd client
 set -a; . ./.env; set +a
-PARAMS=0x... npm run watch
+npm run watch      # PARAMS must be set in .env (or on the command line)
 ```
 
 The watcher polls `RelayerRegistry` for `Challenged` events addressed to this relayer. For each one it either posts
@@ -164,14 +166,29 @@ above.
 
 ### How unbonding happens
 
-No script in this repository calls the exit functions. Unbonding is two calls on `RelayerRegistry` from the
-relayer address:
+Unbonding is two calls on `RelayerRegistry` from the relayer address:
 
 1. `requestExit()`: stop taking work. The bond stays slashable until `exitAt = now + UNBOND_DELAY`.
 2. `withdrawBond()`: after `exitAt`, deletes the relayer record and returns the remaining bond.
 
 `UNBOND_DELAY` defaults to 7 days in the RelayerParams constructor (governance bounds 3 to 60 days), and
 `script/DeploySepolia.s.sol` does not change it. Keep the watcher running until `withdrawBond()` has gone through.
+
+### Script: `script/exit-sepolia.sh`
+
+`script/exit-sepolia.sh` sends these two calls with `cast`. It is Sepolia only: it stops unless
+`cast chain-id` returns `11155111`. It reads `RPC_URL`, `REGISTRY` and `RELAYER_PRIVATE_KEY` from the environment
+(the same names as `client/.env.example`) and never prints the key. Run it from the repository root:
+
+```bash
+set -a; . client/.env; set +a
+script/exit-sepolia.sh status     # read only: bond, exitAt, registered, ejected, block time
+script/exit-sepolia.sh request    # requestExit(); refuses if not registered or already exiting
+script/exit-sepolia.sh withdraw   # withdrawBond(); refuses before exitAt
+```
+
+The key is handed to `cast send` with `--private-key`, so it is visible in the local process list while `cast`
+runs. Use a testnet-only key on a machine you control.
 
 ## 6. What the processes log
 
