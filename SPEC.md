@@ -215,7 +215,7 @@ All of these live in RelayerParams. Each has hard bounds in code that no vote ca
 | 0, done 8.12 | Contracts, 111 Foundry tests plus 3 invariant properties, local anvil end-to-end run, gas table, Sepolia deploy script and smoke test (rehearsed on a local chain with Sepolia's chain id) | All green, docs/GAS.md generated |
 | 1, Sepolia (approved 8.12) | Deploy with a new testnet-only key and a test token with permit standing in for $EPH. The smoke test registers one ephemeral relayer and one external relayer with the same bond, runs permit, 7702 and sponsored withdrawals, shows EPH credits closed then opened through the timelock gate, and slashes by both paths | docs/SEPOLIA_SMOKE.md with every transaction linked on Etherscan |
 | 2, SDK | Opt-in "withdraw without gas" in @ephmoney/stealth-receive and the extension, wallet-side random delays, Tor/OHTTP transport | Two wallets or dApps test it on Sepolia |
-| 3, security review | Independent review with a named reviewer and a public report, bug bounty for the relay contracts, fixes tracked in the open | Report published; nothing critical left open |
+| 3, security review | Independent review with a named reviewer and a public report, public credit for security reports on the relay contracts, fixes tracked in the open | Report published; nothing critical left open |
 | 4, mainnet limited | Only after phase 3 and Sirius's explicit go. Closed admission (2 to 5 relayers), low caps, ETH credits first. EPH credits stay off until one month after ETH credits go live, enforced on-chain (section 6) | No incidents for 30 days |
 | 5, open | ADMISSION_OPEN by holder vote, phase 2 then phase 3 governance | Votes executed through the timelock |
 
