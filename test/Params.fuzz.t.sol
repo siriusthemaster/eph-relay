@@ -6,7 +6,8 @@ import {RelayerParams} from "../src/RelayerParams.sol";
 
 /// @notice Fuzz tests for RelayerParams: every bounded parameter accepts values inside its range and rejects values
 ///         outside it, only the governor can queue or cancel a change, and queue, cancel and execute emit the
-///         expected events. Test code only, no contract change.
+///         expected events. Section 5 adds the deployment gates, the EPH credit delay, GO_LIVE_ETH, the ejection
+///         cap at execution, ADMIT and admitInitial. Test code only, no contract change.
 contract ParamsFuzzTest is Base {
     uint8 constant N_PARAMS = 14;
     uint8 constant N_KINDS = 8;
@@ -364,5 +365,165 @@ contract ParamsFuzzTest is Base {
         _skip(2 days);
         params.execute(b);
         assertEq(_get(RelayerParams.Param.MAX_FEE_BPS), v);
+    }
+
+    // ------------------------------------------------------------ 5. deployment gates and one-shot switches (C-049)
+
+    /// @notice The constructor refuses a timelock floor or an EPH credit delay under 1 minute on any chain, and under
+    ///         2 days or 30 days on chain id 1. Whatever it accepts becomes the lower bound of TIMELOCK_DELAY and its
+    ///         starting value, so no vote can take the timelock under the deployment floor.
+    function testFuzz_constructor_gates(uint256 minT, uint256 delay, bool mainnet) public {
+        minT = bound(minT, 0, 60 days);
+        delay = bound(delay, 0, 120 days);
+        if (mainnet) vm.chainId(1);
+        bool weak = minT < 1 minutes || delay < 1 minutes || (mainnet && (minT < 2 days || delay < 30 days));
+        if (weak) {
+            vm.expectRevert(RelayerParams.WeakMainnetConfig.selector);
+            new RelayerParams(gov, bountyPool, minT, delay, false);
+            return;
+        }
+        RelayerParams q = new RelayerParams(gov, bountyPool, minT, delay, false);
+        assertEq(q.minTimelock(), minT);
+        assertEq(q.ephCreditDelay(), delay);
+        assertEq(q.get(RelayerParams.Param.TIMELOCK_DELAY), minT);
+        (uint256 lo, uint256 hi) = q.bounds(uint8(RelayerParams.Param.TIMELOCK_DELAY));
+        assertEq(lo, minT);
+        assertEq(hi, 30 days);
+        if (minT > 0) {
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    RelayerParams.OutOfBounds.selector, uint8(RelayerParams.Param.TIMELOCK_DELAY), minT - 1
+                )
+            );
+            vm.prank(gov);
+            q.queue(RelayerParams.Kind.SET_PARAM, uint8(RelayerParams.Param.TIMELOCK_DELAY), address(0), minT - 1, 0);
+        }
+    }
+
+    /// @notice EPH credits can be switched on only at or after go-live + ephCreditDelay, checked at execution, for
+    ///         any moment the proposal is queued or executed. One second early reverts EphCreditsTooEarly.
+    function testFuzz_ephCredits_delayBoundary(uint256 queueAfter, uint256 execAfter) public {
+        _goLiveEth();
+        uint256 liveAt = params.ethCreditsLiveAt();
+        uint256 gate = liveAt + params.ephCreditDelay();
+        queueAfter = bound(queueAfter, 0, 40 days);
+        _skip(queueAfter);
+        vm.prank(gov);
+        bytes32 id = params.queue(RelayerParams.Kind.SET_EPH_CREDITS, 0, address(0), 1, 0);
+        uint256 eta = _now() + _get(RelayerParams.Param.TIMELOCK_DELAY);
+        uint256 earliest = eta > gate ? eta : gate;
+        execAfter = bound(execAfter, eta, earliest + 10 days);
+        vm.warp(execAfter);
+        if (execAfter < gate) {
+            vm.expectRevert(RelayerParams.EphCreditsTooEarly.selector);
+            params.execute(id);
+            assertFalse(params.ephCreditsOpen());
+            // The same proposal is still queued and runs exactly at the gate.
+            vm.warp(gate - 1);
+            vm.expectRevert(RelayerParams.EphCreditsTooEarly.selector);
+            params.execute(id);
+            vm.warp(gate);
+        }
+        params.execute(id);
+        assertTrue(params.ephCreditsEnabled());
+        assertTrue(params.ephCreditsOpen());
+    }
+
+    /// @notice GO_LIVE_ETH runs once. A second one cannot be queued after it ran, and one queued before it ran
+    ///         reverts AlreadyLive at execution. The go-live time never moves.
+    function testFuzz_goLiveEth_once(uint256 gap) public {
+        gap = bound(gap, 0, 30 days);
+        vm.startPrank(gov);
+        bytes32 a = params.queue(RelayerParams.Kind.GO_LIVE_ETH, 0, address(0), 0, 0);
+        bytes32 b = params.queue(RelayerParams.Kind.GO_LIVE_ETH, 0, address(0), 0, 0);
+        vm.stopPrank();
+        _skip(2 days + gap);
+        params.execute(a);
+        uint64 liveAt = params.ethCreditsLiveAt();
+        assertEq(liveAt, _now());
+        _skip(1);
+        vm.expectRevert(RelayerParams.AlreadyLive.selector);
+        params.execute(b);
+        vm.expectRevert(RelayerParams.AlreadyLive.selector);
+        vm.prank(gov);
+        params.queue(RelayerParams.Kind.GO_LIVE_ETH, 0, address(0), 0, 0);
+        assertEq(params.ethCreditsLiveAt(), liveAt);
+    }
+
+    /// @notice An ejection queued at bps is capped at execution by the EVIDENCE_SLASH_MAX_BPS in force then, so a
+    ///         cap lowered while the ejection waits applies to it. The slashed EPH goes to the bounty pool.
+    function testFuzz_eject_capAppliedAtExecution(uint256 bps, uint256 newCap) public {
+        uint256 cap = _get(RelayerParams.Param.EVIDENCE_SLASH_MAX_BPS);
+        bps = bound(bps, 0, cap);
+        newCap = bound(newCap, 0, 10_000);
+        _register(relayer);
+        vm.startPrank(gov);
+        bytes32 ej = params.queue(RelayerParams.Kind.EJECT, 0, relayer, bps, keccak256("evidence"));
+        bytes32 setCap = params.queue(
+            RelayerParams.Kind.SET_PARAM, uint8(RelayerParams.Param.EVIDENCE_SLASH_MAX_BPS), address(0), newCap, 0
+        );
+        vm.stopPrank();
+        _skip(2 days);
+        params.execute(setCap);
+        uint256 poolBefore = eph.balanceOf(bountyPool);
+        params.execute(ej);
+        uint256 applied = bps > newCap ? newCap : bps;
+        uint256 taken = BOND * applied / 10_000;
+        (uint128 bond,,, bool ejected,,) = registry.relayers(relayer);
+        assertEq(bond, BOND - taken);
+        assertTrue(ejected);
+        assertFalse(params.admitted(relayer));
+        assertEq(eph.balanceOf(bountyPool) - poolBefore, taken);
+    }
+
+    /// @notice ADMIT stores exactly value == 1 for any target, and a later ADMIT with 0 revokes it.
+    function testFuzz_admit_setsAndRevokes(address who) public {
+        vm.startPrank(gov);
+        bytes32 a = params.queue(RelayerParams.Kind.ADMIT, 0, who, 1, 0);
+        bytes32 r = params.queue(RelayerParams.Kind.ADMIT, 0, who, 0, 0);
+        vm.stopPrank();
+        _skip(2 days);
+        params.execute(a);
+        assertTrue(params.admitted(who));
+        params.execute(r);
+        assertFalse(params.admitted(who));
+    }
+
+    /// @notice admitInitial: deployer only, at most 5 addresses, none zero, and closed for good once wire() ran.
+    function testFuzz_admitInitial_rules(address other, uint8 n, uint256 zeroAt) public {
+        RelayerParams q = new RelayerParams(gov, bountyPool, 2 days, 30 days, false);
+        vm.assume(other != address(this));
+        n = uint8(bound(n, 0, 8));
+        address[] memory list = new address[](n);
+        for (uint256 i = 0; i < n; i++) {
+            list[i] = address(uint160(uint256(keccak256(abi.encode("relayer", i)))));
+        }
+
+        vm.expectRevert(RelayerParams.AlreadyWired.selector);
+        vm.prank(other);
+        q.admitInitial(list);
+
+        if (n > 5) {
+            vm.expectRevert(RelayerParams.TooMany.selector);
+            q.admitInitial(list);
+        } else if (n > 0) {
+            uint256 z = bound(zeroAt, 0, n - 1);
+            address keep = list[z];
+            list[z] = address(0);
+            vm.expectRevert(RelayerParams.BadTarget.selector);
+            q.admitInitial(list);
+            list[z] = keep;
+            q.admitInitial(list);
+            for (uint256 i = 0; i < n; i++) {
+                assertTrue(q.admitted(list[i]));
+            }
+        }
+
+        q.wire(address(registry));
+        address[] memory one = new address[](1);
+        one[0] = address(0xBEEF);
+        vm.expectRevert(RelayerParams.AlreadyClosed.selector);
+        q.admitInitial(one);
+        assertFalse(q.admitted(address(0xBEEF)));
     }
 }
