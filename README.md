@@ -27,6 +27,36 @@ Independent review is being scoped, not done yet. Please report security issues 
 - SPEC.md: design, slashing, governance, threat model, roadmap
 - docs/GAS.md: gas table from a local anvil run
 
+**Try to break it**
+
+Try to find a way to break eph-relay: steal tokens from a stealth address, get a withdrawal executed without the stealth key's signature, replay or redirect one, drain the gas tank, or get an honest relayer slashed. Please try on Sepolia or on a local fork only (see the rules below).
+
+- Report: send what you find privately to devs@ephemeral.money as a security report. Do not open a public issue for it. Include the affected contract or file, the commit or deployment, steps to reproduce (a failing test or a script is ideal), and what an attacker gains.
+- Credit: a valid security report gets public credit in this repository, unless the reporter prefers to stay anonymous. Security reports are handled for credit only. There is no reward or payment for them.
+- Review status: Independent review of eph-relay is being scoped.
+
+Scope:
+
+- The contracts in src/ that are deployed on Ethereum mainnet and Sepolia: StealthForwarder, StealthDelegate, RelayerRegistry, GasTank, RelayerParams and the oracle contracts (addresses in the Deployments tables below).
+- The sink contracts in src/sinks/, which are not deployed on mainnet.
+- The relayer and wallet client in client/, including the HTTP relay server and the challenge watcher.
+- The deploy scripts in script/, where a flaw could deploy or wire the wrong code.
+
+Out of scope:
+
+- Attacks on Ethereum mainnet, or on any real user, relayer or third party.
+- Third-party code this repository does not control: tokens, Permit2, RPC providers, wallets, and the Privacy Pools contracts behind the sinks.
+- Limits already written down in SPEC.md or in the contract comments, unless you show a larger impact than the text admits.
+- Reports from automated scanners with no working proof, gas optimizations, and style issues.
+- Social engineering, phishing, or attacks on the accounts or infrastructure of maintainers.
+
+Rules (safe harbor style):
+
+- Test only on Sepolia, on a local chain (anvil), or on a local fork of mainnet. Never send attack transactions to the mainnet contracts, and never move, freeze or put at risk funds that are not yours.
+- Do not degrade the service for users or relayers, and do not spam public networks.
+- Give us reasonable time to fix a valid report before you publish it.
+- Act in good faith and only as far as you need to show the problem.
+
 **Mainnet deployment (v2, 11 Dec 2026, blocks 26608649-26608663; replaces the 9 Dec 2026 v1 deployment)**
 
 v2 deployed on Ethereum mainnet on 11 Dec 2026 from deployer 0x776AC9f9dc302ca31f5bfb174F0B4B811c1683eC. Addresses are in deployments/mainnet.json and in the table below.
