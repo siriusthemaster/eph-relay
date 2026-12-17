@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Test} from "forge-std/Test.sol";
+import {console2} from "forge-std/console2.sol";
 import {Base} from "./Base.t.sol";
 import {RelayerParams} from "../src/RelayerParams.sol";
 import {RelayerRegistry} from "../src/RelayerRegistry.sol";
@@ -66,6 +67,18 @@ contract RegistryHandler is Test {
     bool public rechallengeWithoutRebuttal; // an open, unrebutted challenge was overwritten
     bool public rechallengeUnfunded; // a challenge (first or fresh) went through while the stealth balance was short
 
+    // T039: per relayer bond ledger and exit timing
+    uint256[3] public ghostBond; // register + addBond - slashes - ejections - withdrawBond, per relayer
+    uint64[3] public ghostExitAt; // set by requestExit (or an ejection) to now + UNBOND_DELAY, cleared by withdrawBond
+    uint256 public withdrawCount;
+    uint256 public exitingSlashes; // slashes that landed while the relayer was exiting and before exitAt
+    bool public payoutMismatch; // withdrawBond paid something other than the ledger bond, or kept the record
+    bool public bondMovedOffRules; // a register or addBond moved a different amount than it booked
+    bool public exitAtMoved; // a second requestExit went through, or exitAt != request time + UNBOND_DELAY
+    bool public withdrawWrongReason; // withdrawBond reverted with a reason other than NotExiting / TooEarly
+    bool public withdrawBlocked; // withdrawBond reverted at or after exitAt
+    bool public exitingNotSlashable; // a slash on a registered relayer was refused with NotRegistered or Exiting
+
     constructor(
         RelayerRegistry registry_,
         StealthForwarder fwd_,
@@ -96,15 +109,24 @@ contract RegistryHandler is Test {
         i = bound(i, 0, 2);
         uint256 minBond = params.get(RelayerParams.Param.MIN_BOND);
         bond = bound(bond, minBond, 3 * minBond);
+        uint256 balBefore = eph.balanceOf(actors[i]);
         vm.prank(actors[i]);
-        try registry.register(bond, actors[i], keccak256(abi.encode(i))) {} catch {}
+        try registry.register(bond, actors[i], keccak256(abi.encode(i))) {
+            if (balBefore - eph.balanceOf(actors[i]) != bond) bondMovedOffRules = true;
+            ghostBond[i] = bond;
+            ghostExitAt[i] = 0;
+        } catch {}
     }
 
     function addBond(uint256 i, uint256 amount) external {
         i = bound(i, 0, 2);
         amount = bound(amount, 0, params.get(RelayerParams.Param.MIN_BOND));
+        uint256 balBefore = eph.balanceOf(actors[i]);
         vm.prank(actors[i]);
-        try registry.addBond(amount) {} catch {}
+        try registry.addBond(amount) {
+            if (balBefore - eph.balanceOf(actors[i]) != amount) bondMovedOffRules = true;
+            ghostBond[i] += amount;
+        } catch {}
     }
 
     function setPolicy(uint256 i, uint256 minFeeBps, uint256 window) external {
@@ -117,8 +139,14 @@ contract RegistryHandler is Test {
 
     function requestExit(uint256 i) external {
         i = bound(i, 0, 2);
+        (, uint64 prevExitAt,,,,) = registry.relayers(actors[i]);
         vm.prank(actors[i]);
-        try registry.requestExit() {} catch {}
+        try registry.requestExit() {
+            (, uint64 exitAt,,,,) = registry.relayers(actors[i]);
+            uint256 expected = block.timestamp + params.get(RelayerParams.Param.UNBOND_DELAY);
+            if (prevExitAt != 0 || exitAt != expected) exitAtMoved = true;
+            ghostExitAt[i] = exitAt;
+        } catch {}
     }
 
     function withdrawBond(uint256 i, uint256 secs) external {
@@ -126,10 +154,20 @@ contract RegistryHandler is Test {
         // one call in four jumps far enough to pass UNBOND_DELAY; that also expires every open withdrawal
         _warp(secs % 4 == 0 ? bound(secs, 0, 8 days) : bound(secs, 0, 2 hours));
         (, uint64 exitAt,,,,) = registry.relayers(actors[i]);
+        uint256 balBefore = eph.balanceOf(actors[i]);
         vm.prank(actors[i]);
         try registry.withdrawBond() {
             if (exitAt == 0 || block.timestamp < exitAt) earlyWithdrawPassed = true;
-        } catch {}
+            (uint128 bondLeft,, bool reg,,,) = registry.relayers(actors[i]);
+            if (eph.balanceOf(actors[i]) - balBefore != ghostBond[i] || reg || bondLeft != 0) payoutMismatch = true;
+            ghostBond[i] = 0;
+            ghostExitAt[i] = 0;
+            withdrawCount++;
+        } catch (bytes memory ret) {
+            bytes4 want = exitAt == 0 ? RelayerRegistry.NotExiting.selector : RelayerRegistry.TooEarly.selector;
+            if (ret.length != 4 || bytes4(ret) != want) withdrawWrongReason = true;
+            if (exitAt != 0 && block.timestamp >= exitAt) withdrawBlocked = true;
+        }
     }
 
     /// @dev Timelocked EJECT through RelayerParams, the only path to governanceSlash.
@@ -150,6 +188,10 @@ contract RegistryHandler is Test {
         if (bondBefore - bondAfter != amount) slashOverBond = true;
         if (eph.balanceOf(bountyPool) - poolBefore != amount) splitBroken = true;
         ghostPool += amount;
+        ghostBond[i] -= amount;
+        if (ghostExitAt[i] == 0) {
+            ghostExitAt[i] = uint64(block.timestamp + params.get(RelayerParams.Param.UNBOND_DELAY));
+        }
     }
 
     // ------------------------------------------------------------------ withdrawals and receipts
@@ -199,6 +241,7 @@ contract RegistryHandler is Test {
     function execute(uint256 k, uint256 secs) external {
         if (ws.length == 0) return;
         _warp(bound(secs, 0, 2 hours));
+        k = k % ws.length; // keeps k + n from overflowing on huge fuzz inputs
         // the first withdrawal from a random start that has not run yet
         for (uint256 n = 0; n < ws.length; n++) {
             if (fwd.executedAt(fwd.hashWithdrawal(ws[(k + n) % ws.length])) == 0) {
@@ -240,6 +283,7 @@ contract RegistryHandler is Test {
     ///      path is reached often enough; a refused slash changes nothing.
     function slashLate(uint256 r, uint256 c) external {
         address claimant = claimants[bound(c, 0, 1)];
+        r = r % 64; // keeps r + n from overflowing on huge fuzz inputs
         for (uint256 n = 0; n < receipts.length; n++) {
             Rc memory rc = receipts[(r + n) % receipts.length];
             if (rc.relayBy == 0) continue; // its withdrawal slot was reused
@@ -290,6 +334,7 @@ contract RegistryHandler is Test {
     /// @dev Same search as slashLate, over every (withdrawal, relayer) pair.
     function slashCensored(uint256 i, uint256 k, uint256 c) external {
         address claimant = claimants[bound(c, 0, 1)];
+        (i, k) = (i % 3, k % 8); // keeps i + n and k + n / 3 from overflowing on huge fuzz inputs
         for (uint256 n = 0; n < ws.length * 3; n++) {
             address who = actors[(i + n) % 3];
             bytes32 digest = fwd.hashWithdrawal(ws[(k + n / 3) % ws.length]);
@@ -314,14 +359,23 @@ contract RegistryHandler is Test {
     }
 
     function _slash(address who, bytes32 digest, address claimant, bytes memory call) internal returns (bool) {
-        (uint128 bondBefore,,,,,) = registry.relayers(who);
+        (uint128 bondBefore, uint64 exitAt, bool reg,,,) = registry.relayers(who);
         uint256 poolBefore = eph.balanceOf(bountyPool);
         uint256 claimantBefore = eph.balanceOf(claimant);
         vm.prank(claimant);
-        (bool ok,) = address(registry).call(call);
-        if (!ok) return false;
+        (bool ok, bytes memory why) = address(registry).call(call);
+        if (!ok) {
+            // an exit request never shields a registered relayer from a proven fault
+            if (
+                reg && why.length == 4
+                    && (bytes4(why) == RelayerRegistry.NotRegistered.selector
+                        || bytes4(why) == RelayerRegistry.Exiting.selector)
+            ) exitingNotSlashable = true;
+            return false;
+        }
 
         slashCount++;
+        if (exitAt != 0 && block.timestamp < exitAt) exitingSlashes++;
         _track(digest, who);
         slashesOf[digest][who]++;
         (uint128 bondAfter,,,,,) = registry.relayers(who);
@@ -336,6 +390,7 @@ contract RegistryHandler is Test {
         if (reward != amount * params.get(RelayerParams.Param.CLAIMANT_REWARD_BPS) / 10_000) splitBroken = true;
         ghostRewards += reward;
         ghostPool += toPool;
+        ghostBond[_idx(who)] -= amount;
 
         // the same fault again, in the same block, must be refused with AlreadySlashed
         vm.prank(claimant);
@@ -344,6 +399,13 @@ contract RegistryHandler is Test {
             secondSlashNotRefused = true;
         }
         return true;
+    }
+
+    function _idx(address who) internal view returns (uint256) {
+        for (uint256 i = 0; i < 3; i++) {
+            if (actors[i] == who) return i;
+        }
+        revert("unknown relayer");
     }
 
     function _track(bytes32 digest, address who) internal {
@@ -498,5 +560,46 @@ contract RegistryInvariant is Base {
             (bytes32 d, address r) = h.pair(j);
             assertEq(registry.challengedAt(d, r), h.lastChallengedAt(d, r));
         }
+    }
+
+    /// @notice 6 (T039). Per relayer, the stored bond equals the ledger register + addBond - slashes - ejections,
+    ///         reset by withdrawBond, and every deposit and payout moves exactly the booked amount. So no bond
+    ///         leaves except through withdrawBond (which pays the whole remaining bond and deletes the record) or a
+    ///         slash.
+    function invariant_bondLeavesOnlyByRules() public view {
+        for (uint256 i = 0; i < 3; i++) {
+            (uint128 bond,,,,,) = registry.relayers(h.actors(i));
+            assertEq(bond, h.ghostBond(i), "bond differs from the ledger");
+        }
+        assertFalse(h.bondMovedOffRules(), "register or addBond moved an unbooked amount");
+        assertFalse(h.payoutMismatch(), "withdrawBond paid other than the remaining bond");
+    }
+
+    /// @notice 7 (T039). exitAt is set once, to request time + UNBOND_DELAY (or by an ejection), and does not move
+    ///         until withdrawBond deletes the record. withdrawBond reverts NotExiting without an exit request and
+    ///         TooEarly before exitAt, and never reverts at or after exitAt.
+    function invariant_exitAndWithdrawTiming() public view {
+        for (uint256 i = 0; i < 3; i++) {
+            (, uint64 exitAt,,,,) = registry.relayers(h.actors(i));
+            assertEq(exitAt, h.ghostExitAt(i), "exitAt moved");
+        }
+        assertFalse(h.exitAtMoved(), "requestExit set a wrong or second exitAt");
+        assertFalse(h.withdrawWrongReason(), "withdrawBond reverted with an unexpected reason");
+        assertFalse(h.withdrawBlocked(), "withdrawBond reverted at or after exitAt");
+    }
+
+    /// @notice 8 (T039). A relayer that requested exit stays slashable until it withdraws: a slash against a
+    ///         registered relayer is never refused for its exit state (only for the fault rules).
+    function invariant_exitingStillSlashable() public view {
+        assertFalse(h.exitingNotSlashable(), "slash refused because of the exit state");
+        for (uint256 i = 0; i < 3; i++) {
+            (, uint64 exitAt, bool reg,,,) = registry.relayers(h.actors(i));
+            if (exitAt != 0) assertTrue(reg, "exiting relayer lost its registration before withdrawBond");
+        }
+    }
+
+    function afterInvariant() public view {
+        console2.log("slashes", h.slashCount(), "while exiting", h.exitingSlashes());
+        console2.log("withdrawBond ok", h.withdrawCount(), "challenges", h.challengeCount());
     }
 }
