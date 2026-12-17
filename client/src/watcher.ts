@@ -55,6 +55,12 @@ export type WatcherConfig = {
   pollMs: number;
   /** Blocks scanned back on start. Default covers CHALLENGE_WINDOW_MAX (1 h) + LATE_GRACE on mainnet twice over. */
   lookbackBlocks: bigint;
+  /**
+   * First block of the first scan (inclusive). When set, lookbackBlocks is ignored and the first scan starts here, so a
+   * restart can resume from a persisted resumeBlock(). If it is above the current head, scanOnce throws and leaves the
+   * cursor unset; the start() loop logs that and retries with backoff, so scanning begins once the head reaches it.
+   */
+  startBlock?: bigint;
   /** Largest block range per getLogs call (public RPCs cap this). */
   chunkBlocks: bigint;
   /** Gas safety: never send proveUnexecutable with a higher gas limit than this. */
@@ -117,12 +123,31 @@ export class ChallengeWatcher {
   readonly cfg: WatcherConfig;
   private next = -1n;
   private readonly jobs = new Map<string, Promise<Outcome>>();
+  /** Block of each challenge whose job has not closed (or closed as "stopped"). */
+  private readonly open = new Map<string, bigint>();
   readonly outcomes = new Map<string, Outcome>();
   private stopped = false;
   private loop?: Promise<void>;
 
   constructor(readonly ops: ChainOps, cfg: Partial<WatcherConfig> = {}) {
     this.cfg = { ...DEFAULT_WATCHER_CONFIG, ...cfg };
+    if (this.cfg.startBlock !== undefined && this.cfg.startBlock < 0n) throw new Error("startBlock must be >= 0");
+  }
+
+  /** Next block the scan will read, or undefined before the first scan. Every block below it has been scanned. */
+  get nextBlock(): bigint | undefined {
+    return this.next < 0n ? undefined : this.next;
+  }
+
+  /**
+   * Block to persist and pass back as startBlock on restart: nextBlock, or the block of the earliest challenge whose job
+   * is still open (or ended "stopped"), so a restart picks that challenge up again. Undefined before the first scan.
+   */
+  resumeBlock(): bigint | undefined {
+    if (this.next < 0n) return undefined;
+    let b = this.next;
+    for (const at of this.open.values()) if (at < b) b = at;
+    return b;
   }
 
   static key(ev: Pick<ChallengeEvent, "digest" | "relayer" | "txHash">) {
@@ -138,7 +163,11 @@ export class ChallengeWatcher {
   /** One scan step: read new blocks, start a job for each new challenge. Returns the jobs started. */
   async scanOnce(): Promise<string[]> {
     const head = await this.ops.blockNumber();
-    if (this.next < 0n) this.next = head > this.cfg.lookbackBlocks ? head - this.cfg.lookbackBlocks : 0n;
+    if (this.next < 0n) {
+      const s = this.cfg.startBlock;
+      if (s !== undefined && s > head) throw new Error(`startBlock ${s} is above head ${head}`);
+      this.next = s ?? (head > this.cfg.lookbackBlocks ? head - this.cfg.lookbackBlocks : 0n);
+    }
     const started: string[] = [];
     while (this.next <= head) {
       const to = this.next + this.cfg.chunkBlocks - 1n < head ? this.next + this.cfg.chunkBlocks - 1n : head;
@@ -147,8 +176,10 @@ export class ChallengeWatcher {
         const k = ChallengeWatcher.key(ev);
         if (this.jobs.has(k)) continue;
         this.cfg.log("warn", "challenge received", { digest: ev.digest, tx: ev.txHash, block: ev.blockNumber.toString() });
+        this.open.set(k, ev.blockNumber);
         const p = this.handle(ev).then((o) => {
           this.outcomes.set(k, o);
+          if (o !== "stopped") this.open.delete(k);
           this.cfg.log(o === "rebutted" || o === "executed" ? "info" : "error", `challenge closed: ${o}`, { digest: ev.digest });
           return o;
         });

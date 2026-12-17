@@ -7,6 +7,8 @@
  * The key is read from the environment only and is never logged. Mainnet (chain 1) additionally needs
  * ALLOW_MAINNET=1, so a test config cannot sign there by accident. Optional caps: MAX_GAS, MAX_FEE_GWEI,
  * URGENT_MAX_FEE_GWEI, LOOKBACK_BLOCKS, CHUNK_BLOCKS, POLL_MS, EXECUTE=0 (only rebut, never relay).
+ * START_BLOCK (optional): first block to scan instead of head - LOOKBACK_BLOCKS. On stop the daemon prints the block
+ * to pass as START_BLOCK on the next run; a START_BLOCK above the head is retried until the head reaches it.
  */
 import { createPublicClient, createWalletClient, http, isAddress, parseGwei, type Address, type Hex, type PublicClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -50,12 +52,15 @@ async function main() {
     lookbackBlocks: BigInt(env("LOOKBACK_BLOCKS", "600")),
     chunkBlocks: BigInt(env("CHUNK_BLOCKS", "500")),
     pollMs: Number(env("POLL_MS", "4000")),
+    startBlock: process.env.START_BLOCK ? BigInt(process.env.START_BLOCK) : undefined,
   });
   console.log(`[challenge-watcher] chain ${id}, relayer ${relayer.address}, registry ${relayer.cfg.registry}`);
   w.start();
   const quit = async () => {
     console.log("[challenge-watcher] stopping, waiting for open jobs");
     await w.stop();
+    const resume = w.resumeBlock();
+    if (resume !== undefined) console.log(`[challenge-watcher] resume with START_BLOCK=${resume}`);
     process.exit(0);
   };
   process.on("SIGINT", quit);
