@@ -3,12 +3,16 @@
 #   .gas-snapshot   regenerated with `forge snapshot --fuzz-seed 1`
 #   README.md       the "forge test runs N tests (checked D), including I invariant
 #                   properties. S more mainnet fork tests are skipped" line
+#   docs/GAS-SNAPSHOT.md
+#                   the per-contract gas tables (from the first "### " heading to the
+#                   end of the file), from the gas report of the same run
 #
 # Usage (from any directory inside the checkout):
-#   scripts/post-merge-refresh.sh            rewrite .gas-snapshot and the README line
-#   scripts/post-merge-refresh.sh --check    change nothing; exit 1 if either is stale
+#   scripts/post-merge-refresh.sh            rewrite whatever is stale
+#   scripts/post-merge-refresh.sh --check    change nothing; exit 1 if any file is stale
 #
-# All numbers come from one local forge run on the current checkout. The fixed
+# All numbers come from one local forge run (forge snapshot --gas-report) on the
+# current checkout. If docs/GAS-SNAPSHOT.md is absent it is skipped. The fixed
 # fuzz seed makes fuzz gas repeat, so `forge snapshot --fuzz-seed 1 --check`
 # passes on the result. Fork tests stay skipped: MAINNET_FORK_RPC_URL is unset
 # for the run. The script never touches src/, pins.json, deployments or scripts.
@@ -18,17 +22,66 @@ cd "$(dirname "$0")/.."
 SEED=1
 SNAP=.gas-snapshot
 README=README.md
+GASDOC=docs/GAS-SNAPSHOT.md
+
+# Turn the forge gas report tables in a forge output file into the markdown
+# tables of docs/GAS-SNAPSHOT.md: one "### Name (path)" section per contract, a
+# deployment line and a Function / Min / Avg / Median / Max / Calls table.
+gas_tables() {
+  awk -F'|' '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function commas(n,   out) {
+      out = ""
+      while (length(n) > 3) { out = "," substr(n, length(n) - 2) out; n = substr(n, 1, length(n) - 3) }
+      return n out
+    }
+    /^\| [^ |]+\.sol:[^ |]+ Contract +\|/ {
+      id = trim($2); sub(/ Contract$/, "", id)
+      path = id; sub(/:.*/, "", path)
+      name = id; sub(/^[^:]*:/, "", name)
+      if (n++) print ""
+      print "### " name " (" path ")"
+      inblock = 1; want = 0; infn = 0
+      next
+    }
+    !inblock { next }
+    /^╰/ { inblock = 0; infn = 0; next }
+    {
+      a = trim($2); b = trim($3)
+      if (a == "Deployment Cost") { want = 1; next }
+      if (want && a ~ /^[0-9]+$/) {
+        print ""
+        print "Deployment cost " commas(a) " gas, deployment size " commas(b) " bytes (initcode, from the gas report)."
+        want = 0; next
+      }
+      if (a == "Function Name") {
+        print ""
+        print "| Function | Min | Avg | Median | Max | Calls |"
+        print "|---|---:|---:|---:|---:|---:|"
+        infn = 1; next
+      }
+      if (infn && b ~ /^[0-9]+$/) {
+        print "| " a " | " b " | " trim($4) " | " trim($5) " | " trim($6) " | " trim($7) " |"
+      }
+    }
+  ' "$1"
+}
 
 mode=write
 case "${1:-}" in
   "") ;;
   --check) mode=check ;;
-  -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
   *) echo "unknown argument: $1 (use --check or no argument)" >&2; exit 2 ;;
 esac
 
 if ! grep -Eq 'forge test runs [0-9]+ tests \(checked [^)]*\), including [0-9]+ invariant properties\. [0-9]+ more mainnet fork tests are skipped' "$README"; then
   echo "README.md: test count line not found; nothing changed" >&2
+  exit 1
+fi
+
+if [ -f "$GASDOC" ] && ! grep -q '^### ' "$GASDOC"; then
+  echo "$GASDOC: no \"### \" table heading found; nothing changed" >&2
   exit 1
 fi
 
@@ -43,7 +96,7 @@ fi
 
 # Run the suite once, writing the snapshot to a temp file. A failing test stops
 # the script before anything in the checkout is changed.
-if ! env -u MAINNET_FORK_RPC_URL forge snapshot --fuzz-seed "$SEED" --snap "$tmp/snap" >"$tmp/out" 2>&1; then
+if ! env -u MAINNET_FORK_RPC_URL forge snapshot --fuzz-seed "$SEED" --gas-report --snap "$tmp/snap" >"$tmp/out" 2>&1; then
   tail -n 40 "$tmp/out" >&2
   echo "forge snapshot failed; nothing changed" >&2
   exit 1
@@ -84,6 +137,23 @@ if [ ! -f "$SNAP" ] || ! cmp -s "$tmp/snap" "$SNAP"; then
   snap_stale=1
 fi
 
+# Gas tables: the doc is split at its first "### " line; only the part from
+# there to the end is generated.
+doc_stale=0
+if [ -f "$GASDOC" ]; then
+  gas_tables "$tmp/out" >"$tmp/tables"
+  if [ ! -s "$tmp/tables" ]; then
+    echo "no gas report tables in the forge output; nothing changed" >&2
+    exit 1
+  fi
+  first=$(grep -n '^### ' "$GASDOC" | head -n 1 | cut -d: -f1)
+  head -n "$((first - 1))" "$GASDOC" >"$tmp/dochead"
+  tail -n "+$first" "$GASDOC" >"$tmp/doctables"
+  if ! cmp -s "$tmp/tables" "$tmp/doctables"; then
+    doc_stale=1
+  fi
+fi
+
 if [ "$mode" = check ]; then
   rc=0
   if [ "$readme_stale" = 1 ]; then
@@ -101,6 +171,14 @@ if [ "$mode" = check ]; then
     rc=1
   else
     echo "$SNAP: up to date"
+  fi
+  if [ ! -f "$GASDOC" ]; then
+    echo "$GASDOC: not present, skipped"
+  elif [ "$doc_stale" = 1 ]; then
+    echo "$GASDOC stale: $(diff "$tmp/doctables" "$tmp/tables" | grep -c '^[<>]' || true) table lines differ"
+    rc=1
+  else
+    echo "$GASDOC: tables up to date"
   fi
   exit "$rc"
 fi
@@ -122,10 +200,33 @@ else
   echo "README.md: counts match"
 fi
 
-# Prove the written snapshot holds on a second run.
-env -u MAINNET_FORK_RPC_URL forge snapshot --fuzz-seed "$SEED" --check >"$tmp/check" 2>&1 || {
+if [ ! -f "$GASDOC" ]; then
+  echo "$GASDOC: not present, skipped"
+elif [ "$doc_stale" = 1 ]; then
+  today=$(LC_ALL=C date '+%-d %b %Y')
+  D="$today" perl -pe \
+    's/^- Source: .*/- Source: tables regenerated by `scripts\/post-merge-refresh.sh` (checked $ENV{D}) on the commit that last changed this file./' \
+    "$tmp/dochead" >"$tmp/newdoc"
+  cat "$tmp/tables" >>"$tmp/newdoc"
+  cp "$tmp/newdoc" "$GASDOC"
+  echo "$GASDOC: tables rewritten ($(grep -c '^### ' "$GASDOC") contracts)"
+else
+  echo "$GASDOC: tables up to date"
+fi
+
+# Prove the written snapshot and tables hold on a second run.
+env -u MAINNET_FORK_RPC_URL forge snapshot --fuzz-seed "$SEED" --gas-report --check >"$tmp/check" 2>&1 || {
   tail -n 40 "$tmp/check" >&2
   echo "forge snapshot --fuzz-seed $SEED --check failed on the second run" >&2
   exit 1
 }
 echo "forge snapshot --fuzz-seed $SEED --check: passed"
+if [ -f "$GASDOC" ]; then
+  gas_tables "$tmp/check" >"$tmp/tables2"
+  first=$(grep -n '^### ' "$GASDOC" | head -n 1 | cut -d: -f1)
+  if ! tail -n "+$first" "$GASDOC" | cmp -s "$tmp/tables2" -; then
+    echo "$GASDOC: tables differ on the second run" >&2
+    exit 1
+  fi
+  echo "$GASDOC: tables repeat on the second run"
+fi
