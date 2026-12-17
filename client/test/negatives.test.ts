@@ -12,15 +12,18 @@ import { withdrawalDigest } from "../src/wallet.js";
  */
 const SEED = keccak256(toBytes("eph-relay/withdrawal-negatives/v1"));
 const CORPUS_HASH = "0x0b4b3597a6ac2099ba315a1135f5a86d6c84623b5d1ea08b2659f1ef396f75f0";
-const DIGESTS_HASH = "0xdd39553647533a82a9f98f92687e69007bb1155985a3775a08c96169a8d1b274";
+const DIGESTS_HASH = "0x700040eef0a71e877dc47604f5e86a6898c09e5298743a92627a859bacfb25b7";
 
-// Foundry fixture (test/Base.t.sol deployment order, block.timestamp 1765000000, chain 31337).
+// Foundry fixture, fixed in WithdrawalNegativesTest.setUp and independent of test/Base.t.sol deployment order:
+// forwarder and token at the low 20 bytes of keccak256 of fixed labels, block.timestamp 1765000000, chain 31337.
+// Re-pin: `forge test --mt testPrintPins -vv` prints CORPUS_HASH and DIGESTS_HASH.
 const CHAIN_ID = 31337;
-const FORWARDER: Address = "0xa0Cb889707d426A7A386870A03bc70d1b0697598";
+const FORWARDER: Address = "0x3BA1984f7B16e501DaF594E916d62F294c37f287";
+const TOKEN: Address = "0x5f1D68aDDeed5b20eAbd3b1542B936632e0189bd";
 const NOW = 1_765_000_000n;
 const BASE: bigint[] = [
   0xe05fcC23807536bEe418f142D19fa0d21BB0cfF7n, // stealth
-  0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72fn, // token
+  BigInt(TOKEN), // token
   50_000n * 10n ** 18n, // amount
   0x006217c47ffA5Eb3F3c92247ffFE22AD998242c5n, // recipient
   500n * 10n ** 18n, // maxFee
@@ -64,6 +67,12 @@ function body(words: bigint[]) {
     pull: { mode: "0", permitDeadline: "0", v: "27", r: z32, s: z32, permit2Nonce: "0", permit2Deadline: "0", permit2Signature: "0x" },
   };
 }
+
+test("negative corpus: fixed fixture addresses come from their labels", () => {
+  const low20 = (label: string) => getAddress(`0x${keccak256(toBytes(label)).slice(-40)}`);
+  assert.equal(low20("eph-relay/withdrawal-negatives/forwarder"), FORWARDER);
+  assert.equal(low20("eph-relay/withdrawal-negatives/token"), TOKEN);
+});
 
 test("negative corpus: same seed gives the same corpus", () => {
   const a = generate();
