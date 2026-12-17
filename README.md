@@ -20,6 +20,13 @@ forge test
 cd client && npm install && npx tsx --test test/*.test.ts
 ```
 
+`scripts/pins-check.sh` checks that the build matches the code pinned in `pins.json` and prints `pins: OK`. It
+needs every submodule checked out recursively, including the ones nested under `lib/permit2` and `lib/solmate`.
+`git clone --recurse-submodules` above does that; in a clone made without it, run
+`git submodule update --init --recursive` before the check. With a plain `git submodule update --init` the nested
+submodules stay empty, the compiled metadata differs and the check reports `pins: FAIL` although the source is
+unchanged.
+
 **Security / disclosure**
 
 Independent review is being scoped, not done yet. Please report security issues privately to devs@ephemeral.money and do not open a public issue for them. Include the affected contract or file, steps to reproduce, and the impact.
