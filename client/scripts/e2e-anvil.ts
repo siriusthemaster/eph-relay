@@ -108,7 +108,7 @@ async function run() {
   await send(deployer, eph.address, eph.abi, "openTrading", []);
   const plain = await deploy("Mocks.sol", "PlainToken");
   const permit2 = await deploy("Permit2.sol", "Permit2");
-  const params = await deploy("RelayerParams.sol", "RelayerParams", [gov.address, bountyPool.address, 2n * 86400n, 30n * 86400n]);
+  const params = await deploy("RelayerParams.sol", "RelayerParams", [gov.address, bountyPool.address, 2n * 86400n, 30n * 86400n, false]);
   const fwd = await deploy("StealthForwarder.sol", "StealthForwarder", [params.address, permit2.address]);
   const reg = await deploy("RelayerRegistry.sol", "RelayerRegistry", [eph.address, params.address, fwd.address]);
   const spot = await deploy("Mocks.sol", "MockSpot");

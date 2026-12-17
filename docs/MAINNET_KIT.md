@@ -56,6 +56,11 @@ RELAYERS="0xRELAYER1 0xRELAYER2" ./script/mainnet/60-safe-batch.sh queue   > saf
 RELAYERS="0xRELAYER1 0xRELAYER2" ./script/mainnet/60-safe-batch.sh execute > safe-execute.json   # execute(id) for each; refuses before the timelock passed
 ```
 
+These two generators assume a fresh deployment whose proposal counter is still 0. On the live v2 deployment, where
+proposal 1 has already been queued, `queue` stops with `proposalCount is already 1: this batch assumes a fresh
+deployment` (checked 17 Dec 2026, read only); a later ADMIT needs a batch built for the current counter, or the
+`cast send` form under "After the deploy" below.
+
 The relayers post their own 1,000,000 EPH bond (RelayerRegistry.register, after they are admitted); the Safe pays no bond. `65-test-safe-batch-on-fork.sh` applies exactly these batches on a mainnet fork (Safe impersonated) and passed on 9.12.2026.
 
 After it: `./script/mainnet/40-post-deploy-check.sh` (read only), `./script/mainnet/50-etherscan-verify.sh` (needs ETHERSCAN_API_KEY, no signing), commit deployments/mainnet.json.

@@ -15,5 +15,10 @@ Most of the mainnet cost is inside the pool (Poseidon hashing and the Merkle tre
 (maxFee and MAX_FEE_BPS) and the voucher cap must leave room for it. Repeat with:
 
 ```
-MAINNET_FORK_RPC_URL=https://ethereum-rpc.publicnode.com MAINNET_FORK_BLOCK=26585076 forge test --match-contract "PrivacyPoolForkTest|PrivacyPoolSinkTest" -vv
+MAINNET_FORK_RPC_URL=<archive RPC> MAINNET_FORK_BLOCK=26585076 forge test --match-contract "PrivacyPoolForkTest|PrivacyPoolSinkTest" -vv
 ```
+
+A pinned `MAINNET_FORK_BLOCK` needs an archive RPC. The public node https://ethereum-rpc.publicnode.com keeps only
+recent state and answers `state not available: historical state` for this block (checked 17 Dec 2026). Without
+`MAINNET_FORK_BLOCK` the same command against that node forks the latest block and passes, but the gas figures can
+then differ from the table above.

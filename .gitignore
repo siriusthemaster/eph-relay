@@ -10,4 +10,5 @@ deployments/local*.json
 .env.mainnet-kit
 deployments/mainnet-dryrun.json
 deployments/mainnet-fork.json
+deployments/mainnet-fork-batch.json
 !.env.example
