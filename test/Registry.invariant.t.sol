@@ -71,6 +71,8 @@ contract RegistryHandler is Test {
     uint256[3] public ghostBond; // register + addBond - slashes - ejections - withdrawBond, per relayer
     uint64[3] public ghostExitAt; // set by requestExit (or an ejection) to now + UNBOND_DELAY, cleared by withdrawBond
     uint256 public withdrawCount;
+    uint256 public registerCount; // successful register calls (setUp included)
+    uint256 public withdrawalCount; // withdrawals signed by newWithdrawal (setUp included)
     uint256 public exitingSlashes; // slashes that landed while the relayer was exiting and before exitAt
     bool public payoutMismatch; // withdrawBond paid something other than the ledger bond, or kept the record
     bool public bondMovedOffRules; // a register or addBond moved a different amount than it booked
@@ -115,6 +117,7 @@ contract RegistryHandler is Test {
             if (balBefore - eph.balanceOf(actors[i]) != bond) bondMovedOffRules = true;
             ghostBond[i] = bond;
             ghostExitAt[i] = 0;
+            registerCount++;
         } catch {}
     }
 
@@ -211,6 +214,7 @@ contract RegistryHandler is Test {
             exclusiveUntil: 0
         });
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(stealthPk, fwd.hashWithdrawal(w));
+        withdrawalCount++;
         // keep at most 8 live withdrawals; the oldest slot is reused once they have expired or run
         if (ws.length < 8) {
             ws.push(w);
@@ -598,8 +602,73 @@ contract RegistryInvariant is Base {
         }
     }
 
+    /// @notice Runs after every invariant run. The counters were only logged before (C-030 open point 3); these are
+    ///         the relations between them that hold on every run. Whether a run reaches a path at all depends on the
+    ///         random sequence, so reachability is pinned by test_handlerReachesExitingSlashAndWithdraw instead.
     function afterInvariant() public view {
         console2.log("slashes", h.slashCount(), "while exiting", h.exitingSlashes());
         console2.log("withdrawBond ok", h.withdrawCount(), "challenges", h.challengeCount());
+
+        // a slash while exiting is a slash
+        assertLe(h.exitingSlashes(), h.slashCount(), "exiting slashes above all slashes");
+
+        // every slash is booked on exactly one tracked (digest, relayer) pair, once
+        uint256 n = h.pairs();
+        uint256 booked;
+        uint256 challenged;
+        for (uint256 j = 0; j < n; j++) {
+            (bytes32 d, address r) = h.pair(j);
+            booked += h.slashesOf(d, r);
+            if (h.lastChallengedAt(d, r) != 0) challenged++;
+        }
+        assertEq(booked, h.slashCount(), "slash count differs from the per pair book");
+        assertLe(h.slashCount(), n, "more slashes than slashable pairs");
+
+        // every challenged pair was opened by a counted challenge
+        assertLe(challenged, h.challengeCount(), "challenged pairs above successful challenges");
+
+        // a liveness slash on a registered relayer always takes a non zero amount, part of it to the pool
+        if (h.slashCount() > 0) assertGt(h.ghostPool(), 0, "slashes paid nothing to the pool");
+
+        // withdrawBond deletes the record: the relayers still registered are the registrations not yet withdrawn
+        uint256 registered;
+        for (uint256 i = 0; i < 3; i++) {
+            (,, bool reg,,,) = registry.relayers(h.actors(i));
+            if (reg) registered++;
+        }
+        assertLe(h.withdrawCount(), h.registerCount(), "more withdrawBond than registrations");
+        assertEq(
+            registered, h.registerCount() - h.withdrawCount(), "registered set differs from register - withdrawBond"
+        );
+
+        // each signed withdrawal runs at most once
+        assertLe(h.executions(), h.withdrawalCount(), "more executions than withdrawals");
+    }
+
+    /// @notice Pins the paths the afterInvariant counters report, so a handler change that stops reaching them
+    ///         fails here rather than going unnoticed in a log line: a receipt broken late while the relayer is
+    ///         exiting is slashed (an exit request is no shield), and withdrawBond pays out after UNBOND_DELAY.
+    function test_handlerReachesExitingSlashAndWithdraw() public {
+        assertEq(h.registerCount(), 3);
+        assertEq(h.withdrawalCount(), 2);
+
+        h.issueReceipt(0, 0, 0); // relayer 0 promises withdrawal 0 by now
+        h.requestExit(0);
+        (, uint64 exitAt,,,,) = registry.relayers(h.actors(0));
+        assertGt(exitAt, block.timestamp);
+
+        h.warp(1 hours); // past relayBy + LATE_GRACE
+        h.execute(0, 0); // withdrawal 0 runs late
+        assertEq(h.executions(), 1);
+        h.slashLate(0, 0);
+        assertEq(h.slashCount(), 1, "late receipt not slashed");
+        assertEq(h.exitingSlashes(), 1, "slash did not land while exiting");
+
+        h.withdrawBond(0, 8 days); // 8 days % 4 == 0: the long jump, past exitAt
+        assertEq(h.withdrawCount(), 1, "withdrawBond did not pay out after exitAt");
+        (,, bool reg,,,) = registry.relayers(h.actors(0));
+        assertFalse(reg);
+
+        afterInvariant();
     }
 }
