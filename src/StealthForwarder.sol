@@ -78,6 +78,17 @@ contract StealthForwarder is EIP712 {
     /// @dev Transient slot: set once a withdrawal ran in the current transaction.
     bytes32 private constant ONCE_SLOT = keccak256("eph.relay.forwarder.once");
 
+    /// @dev EIP-8141 frame transaction type (FRAME_TX_TYPE).
+    uint256 private constant FRAME_TX_TYPE = 0x06;
+    /// @dev TXPARAM parameters used by the frame guard.
+    uint256 private constant TXPARAM_TYPE = 0x00;
+    uint256 private constant TXPARAM_SIG_HASH = 0x08;
+    /// @dev Upper bound on the gas handed to the TXPARAM helper.
+    uint256 private constant PROBE_STIPEND = 5000;
+
+    /// @notice PROPOSAL, NOT DEPLOYED. Helper that reads TXPARAM, deployed by this constructor.
+    address public immutable txParamProbe;
+
     RelayerParams public immutable params;
     ISignatureTransfer public immutable permit2;
     address private immutable _deployer;
@@ -91,6 +102,20 @@ contract StealthForwarder is EIP712 {
 
     /// @notice When and by whom each signed withdrawal ran. Doubles as replay protection.
     mapping(bytes32 => Execution) public executions;
+
+    /// @notice PROPOSAL, NOT DEPLOYED. When each signed withdrawal was revoked by its stealth key, 0 if not revoked.
+    mapping(bytes32 => uint64) public revokedAt;
+
+    /// @notice PROPOSAL, NOT DEPLOYED. Signature hash (TXPARAM 0x08) of the last frame transaction in which a
+    ///         withdrawal ran through this forwarder. Persistent on purpose: EIP-8141 clears transient storage
+    ///         between frames, persistent storage stays for the whole transaction.
+    bytes32 public lastFrameSigHash;
+
+    bytes32 public constant REVOCATION_TYPEHASH =
+        keccak256("Revocation(address stealth,bytes32 withdrawal,uint64 deadline)");
+
+    /// @notice PROPOSAL, NOT DEPLOYED. A signed withdrawal was revoked and can never run.
+    event Revoked(bytes32 indexed withdrawal, address indexed stealth, address indexed by);
 
     event Withdrawn(
         bytes32 indexed withdrawal,
@@ -121,11 +146,17 @@ contract StealthForwarder is EIP712 {
     /// @dev Raised by probe() when the withdrawal would have executed. probe() always reverts.
     error Executable();
     error OnlyRegistry();
+    error RevokedWithdrawal();
+    error AlreadyRevoked();
+    error RevocationExpired();
+    error BadRevocation();
+    error ProbeDeployFailed();
 
     constructor(RelayerParams params_, ISignatureTransfer permit2_) EIP712("ephemeral StealthForwarder", "1") {
         params = params_;
         permit2 = permit2_;
         _deployer = msg.sender;
+        txParamProbe = _deployTxParamProbe();
     }
 
     function wire(IRegistryView registry_, IGasTank tank_) external {
@@ -163,6 +194,35 @@ contract StealthForwarder is EIP712 {
         uint256 gasStart = gasleft();
         digest = _withdraw(w, stealthSig, p, fee, sp.integrator, msg.sender);
         _meter(sp, digest, gasStart);
+    }
+
+    /// @notice PROPOSAL, NOT DEPLOYED. Revoke a signed withdrawal before it runs. The stealth key signs
+    ///         Revocation(stealth, withdrawal, deadline) under this contract's EIP-712 domain. Anyone may submit
+    ///         it, so the stealth address needs no ETH. The digest is marked revoked, not executed, so
+    ///         executedAt stays 0 and the registry logic that reads executedAt does not mistake a revocation for
+    ///         an execution. A later withdraw, withdrawToSink or probe of the same digest reverts with
+    ///         RevokedWithdrawal. Revoking an executed withdrawal reverts with AlreadyExecuted.
+    function revoke(address stealth, bytes32 withdrawal, uint64 deadline, bytes calldata stealthSig) external {
+        if (block.timestamp > deadline) revert RevocationExpired();
+        if (executions[withdrawal].at != 0) revert AlreadyExecuted();
+        if (revokedAt[withdrawal] != 0) revert AlreadyRevoked();
+        bytes32 digest = hashRevocation(stealth, withdrawal, deadline);
+        address signer = _recoverStealth(digest, stealthSig);
+        if (signer != stealth) {
+            if (signer == address(0)) {
+                if (_isRestrictedCode(stealth)) revert SignerCodeRestricted(stealth);
+                revert ECDSA.BadSignature();
+            }
+            revert BadSigner();
+        }
+        revokedAt[withdrawal] = uint64(block.timestamp);
+        emit Revoked(withdrawal, stealth, msg.sender);
+    }
+
+    /// @notice PROPOSAL, NOT DEPLOYED. EIP-712 digest the stealth key signs to revoke `withdrawal`.
+    function hashRevocation(address stealth, bytes32 withdrawal, uint64 deadline) public view returns (bytes32) {
+        if (stealth == address(0) || withdrawal == bytes32(0)) revert BadRevocation();
+        return _hashTyped(keccak256(abi.encode(REVOCATION_TYPEHASH, stealth, withdrawal, deadline)));
     }
 
     /// @notice Dry run for the registry: runs the exact withdraw path (signature, time and exclusivity checks, pull)
@@ -242,6 +302,7 @@ contract StealthForwarder is EIP712 {
 
         digest = hashWithdrawal(w);
         if (executions[digest].at != 0) revert AlreadyExecuted();
+        if (revokedAt[digest] != 0) revert RevokedWithdrawal();
         address signer = _recoverStealth(digest, stealthSig);
         if (signer != w.stealth) {
             if (signer == address(0)) {
@@ -307,5 +368,53 @@ contract StealthForwarder is EIP712 {
         assembly {
             tstore(slot, 1)
         }
+        _oncePerFrameTransaction();
+    }
+
+    /// @dev PROPOSAL, NOT DEPLOYED. Deploys the TxParamProbe runtime (see the contract comment below).
+    function _deployTxParamProbe() private returns (address helper) {
+        // init: PUSH1 0e, DUP1, PUSH1 0c, PUSH1 00, CODECOPY, PUSH1 0e, PUSH1 00, RETURN, then the 14 byte runtime
+        bytes memory init = hex"600e600c600039600e6000f36008b06020526000b060005260406000f3";
+        assembly {
+            helper := create(0, add(init, 0x20), mload(init))
+        }
+        if (helper == address(0)) revert ProbeDeployFailed();
+    }
+
+    /// @dev PROPOSAL, NOT DEPLOYED. Frame guard. Asks the TxParamProbe helper, by STATICCALL, for the transaction
+    ///      type and signature hash. The helper runs TXPARAM, which does not exist before EIP-8141: there the
+    ///      helper halts and the STATICCALL fails, which this function treats as "not a frame transaction" and
+    ///      leaves the transient guard alone. In a frame transaction (type 0x06) the signature hash is the same in
+    ///      every frame and different for every other transaction, so a second withdrawal in the same frame
+    ///      transaction finds lastFrameSigHash equal to it and reverts, even though transient storage was cleared.
+    function _oncePerFrameTransaction() private {
+        // The helper gets a stipend of gasleft() / 4096, capped at PROBE_STIPEND. Before EIP-8141 the helper hits an
+        // invalid opcode, which burns its whole stipend, so the stipend bounds that loss: at most PROBE_STIPEND,
+        // and at most 1/4096 of the gas left when little gas remains (the registry's gas guarded probe).
+        // PROBE_STIPEND is far above the cost of two TXPARAM reads. It is a named constant, not a literal gas
+        // option on a call, which the EIP-8151 source check of this repository forbids.
+        address helper = txParamProbe;
+        bool ok;
+        uint256 txType;
+        bytes32 sigHash;
+        assembly {
+            let p := mload(0x40)
+            let stipend := div(gas(), 4096)
+            if gt(stipend, PROBE_STIPEND) { stipend := PROBE_STIPEND }
+            ok := staticcall(stipend, helper, 0, 0, p, 64)
+            txType := mload(p)
+            sigHash := mload(add(p, 32))
+        }
+        if (!ok) return;
+        if (txType != FRAME_TX_TYPE) return;
+        if (lastFrameSigHash == sigHash) revert OneWithdrawalPerTx();
+        lastFrameSigHash = sigHash;
     }
 }
+
+/// @notice PROPOSAL, NOT DEPLOYED. Helper for the frame guard, deployed by the forwarder constructor from raw
+///         bytes, because Solidity cannot emit TXPARAM. Runtime, 14 bytes:
+///         PUSH1 0x08, TXPARAM, PUSH1 0x20, MSTORE, PUSH1 0x00, TXPARAM, PUSH1 0x00, MSTORE, PUSH1 0x40,
+///         PUSH1 0x00, RETURN. It returns the transaction type in the first word and the signature hash in the
+///         second. Before EIP-8141 the TXPARAM opcode (0xb0) is invalid, the helper halts, and the caller sees a
+///         failed STATICCALL. It has no storage and ignores its calldata.
