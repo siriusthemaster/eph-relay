@@ -7,6 +7,55 @@ import {StealthDelegate} from "../src/StealthDelegate.sol";
 import {SafeERC20} from "../src/lib/SafeERC20.sol";
 import {ECDSA} from "../src/lib/ECDSA.sol";
 
+/// @dev ERC-20 stand-in whose transfer answers in a chosen way: 0 true, 1 false, 2 revert, 3 one byte,
+///      4 true plus an extra word, 5 the word 2 (not a bool), 6 nothing. Only modes 0, 4 and 6 move the balance.
+contract ModeToken {
+    mapping(address => uint256) public balanceOf;
+    uint8 public mode;
+
+    function setMode(uint8 m) external {
+        mode = m;
+    }
+
+    function mint(address to, uint256 a) external {
+        balanceOf[to] += a;
+    }
+
+    function transfer(address to, uint256 a) external returns (bool) {
+        uint8 m = mode;
+        if (m == 2) revert("no");
+        if (m == 0 || m == 4 || m == 6) {
+            balanceOf[msg.sender] -= a;
+            balanceOf[to] += a;
+        }
+        assembly {
+            switch m
+            case 0 {
+                mstore(0, 1)
+                return(0, 32)
+            }
+            case 1 {
+                mstore(0, 0)
+                return(0, 32)
+            }
+            case 3 {
+                mstore(0, 0x0100000000000000000000000000000000000000000000000000000000000000)
+                return(0, 1)
+            }
+            case 4 {
+                mstore(0, 1)
+                mstore(32, 0xdead)
+                return(0, 64)
+            }
+            case 5 {
+                mstore(0, 2)
+                return(0, 32)
+            }
+            default { return(0, 0) }
+        }
+    }
+}
+
 /// @notice Unit and fuzz tests for StealthDelegate, the EIP-7702 delegation target of a stealth address, and for
 ///         the forwarder rules that guard it on the delegate path.
 ///
@@ -14,7 +63,9 @@ import {ECDSA} from "../src/lib/ECDSA.sol";
 ///         OnlyForwarder check (Forwarder.t.sol), replay of one digest, the EIP-712 digest and the binding of every
 ///         field (Forwarder.fuzz.t.sol sections 4 to 6). This file adds what those leave out: pull() itself for any
 ///         caller, token and amount, that the delegate writes no storage, execution under a wrong chain id or a
-///         wrong forwarder, a wrong signing key, and what "replay of a nonce" means.
+///         wrong forwarder, a wrong signing key, and what "replay of a nonce" means. Section 7 (C-050) adds how
+///         pull() treats each kind of token answer, end to end through the forwarder, and a delegate built for any
+///         forwarder address.
 ///         Test code only, no contract change.
 contract StealthDelegateTest is Base {
     function setUp() public override {
@@ -314,5 +365,88 @@ contract StealthDelegateTest is Base {
         fwd.withdraw(w, sig, _delegatePull(), 0, _noSponsor());
         assertEq(plain.balanceOf(recipient), 0);
         assertEq(fwd.executedAt(fwd.hashWithdrawal(w)), 0);
+    }
+
+    // ------------------------------------------------------------ 7. token answers and any forwarder (C-050)
+
+    function _modeToken(uint8 m, uint256 bal) internal returns (ModeToken t) {
+        t = new ModeToken();
+        t.mint(stealth, bal);
+        t.setMode(m);
+    }
+
+    /// @notice pull() succeeds and returns true only when the token answers true (one word, or more words with a
+    ///         true first word) or answers nothing. False, a revert and a one-byte answer revert TransferFailed; a
+    ///         first word that is not a bool reverts. In every failing case the balance does not move.
+    function testFuzz_pull_tokenAnswers(uint8 m, address to, uint256 amount) public {
+        m = uint8(bound(m, 0, 6));
+        vm.assume(to != stealth);
+        ModeToken t = _modeToken(m, 1_000e18);
+        amount = bound(amount, 0, 1_000e18);
+        bool ok = m == 0 || m == 4 || m == 6;
+        if (m == 1 || m == 2 || m == 3) {
+            vm.expectRevert(abi.encodeWithSelector(SafeERC20.TransferFailed.selector, address(t)));
+        } else if (m == 5) {
+            vm.expectRevert();
+        }
+        vm.prank(address(fwd));
+        bool ret = StealthDelegate(stealth).pull(address(t), to, amount);
+        if (ok) {
+            assertTrue(ret);
+            assertEq(t.balanceOf(stealth), 1_000e18 - amount);
+            assertEq(t.balanceOf(to), amount);
+        } else {
+            assertEq(t.balanceOf(stealth), 1_000e18);
+            assertEq(t.balanceOf(to), 0);
+        }
+    }
+
+    /// @notice End to end: a signed withdrawal of a token that does not really transfer (false, revert, short or
+    ///         non-bool answer) reverts as a whole. The digest stays unexecuted, nobody is paid, and the stealth
+    ///         balance is unchanged. With a token that answers true it executes.
+    function testFuzz_withdraw_tokenAnswers(uint8 m, uint256 amount, uint256 nonce) public {
+        m = uint8(bound(m, 0, 6));
+        ModeToken t = _modeToken(m, 1_000e18);
+        amount = bound(amount, 1, 1_000e18);
+        StealthForwarder.Withdrawal memory w = _w(address(t), amount, 0);
+        w.nonce = nonce;
+        bytes memory sig = _signW(w);
+        bytes32 d = fwd.hashWithdrawal(w);
+        (bool ok,) = _call(fwd, relayer, w, sig, 0);
+        if (m == 0 || m == 4 || m == 6) {
+            assertTrue(ok, "a transferring token executes");
+            assertEq(fwd.executedAt(d), _now());
+            assertEq(t.balanceOf(recipient), amount);
+        } else {
+            assertFalse(ok, "a non-transferring token must not execute");
+            assertEq(fwd.executedAt(d), 0);
+            assertEq(t.balanceOf(stealth), 1_000e18);
+            assertEq(t.balanceOf(recipient), 0);
+            assertEq(t.balanceOf(relayer), 0);
+        }
+    }
+
+    /// @notice A delegate built for any forwarder address stores exactly that address, lets only it pull, and
+    ///         refuses every other caller, including the forwarder of this deployment.
+    function testFuzz_constructor_anyForwarder(address f, address caller, uint256 amount) public {
+        vm.assume(f != address(0) && caller != f);
+        StealthDelegate d = new StealthDelegate(f);
+        assertEq(d.forwarder(), f);
+        plain.mint(address(d), 1_000e6);
+        amount = bound(amount, 0, 1_000e6);
+        vm.expectRevert(StealthDelegate.OnlyForwarder.selector);
+        vm.prank(caller);
+        d.pull(address(plain), caller, amount);
+        if (f != address(fwd)) {
+            vm.expectRevert(StealthDelegate.OnlyForwarder.selector);
+            vm.prank(address(fwd));
+            d.pull(address(plain), caller, amount);
+        }
+        vm.assume(caller != address(d));
+        uint256 before = plain.balanceOf(caller);
+        vm.prank(f);
+        assertTrue(d.pull(address(plain), caller, amount));
+        assertEq(plain.balanceOf(caller), before + amount);
+        assertEq(plain.balanceOf(address(d)), 1_000e6 - amount);
     }
 }
