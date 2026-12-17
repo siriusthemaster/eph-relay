@@ -55,12 +55,12 @@ try {
     try { execFileSync('git', ['fetch', '--no-tags', '--quiet', 'origin', 'mainnet-kit'], { stdio: 'ignore' }); } catch {}
     ref = execFileSync('git', ['merge-base', 'HEAD', 'origin/mainnet-kit'], { encoding: 'utf8' }).trim();
   }
+  try { execFileSync('git', ['cat-file', '-e', ref + '^{commit}'], { stdio: 'ignore' }); }
+  catch { execFileSync('git', ['fetch', '--no-tags', '--quiet', 'origin', ref], { stdio: 'ignore' }); }
   const basePins = execFileSync('git', ['show', ref + ':pins.json'], { encoding: 'utf8' });
   if (basePins !== readFileSync('pins.json', 'utf8')) {
     throw new Error('FAIL pins.json differs from the base branch; proposal branches must not edit pins.json');
   }
-  try { execFileSync('git', ['cat-file', '-e', ref + '^{commit}'], { stdio: 'ignore' }); }
-  catch { execFileSync('git', ['fetch', '--no-tags', '--quiet', 'origin', ref], { stdio: 'ignore' }); }
   execFileSync('git', ['worktree', 'add', '--detach', wt, ref], { stdio: 'ignore' });
   execFileSync('git', ['-C', wt, 'submodule', 'update', '--init'], { stdio: 'ignore' });
   execFileSync('forge', ['build'], { cwd: wt, stdio: 'ignore' });
