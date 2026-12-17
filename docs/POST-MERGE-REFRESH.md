@@ -25,3 +25,7 @@ What the script does:
 The fuzz seed is fixed in `foundry.toml` (`[profile.default.fuzz] seed = "0x1"`), so the plain command works by hand: `forge snapshot --check`. Do not add `--fuzz-seed 1`: a seed on the command line replaces the configured one and gives other fuzz inputs, so the fuzz entries differ and the check fails. If `foundry.toml` has no seed, the script falls back to `--fuzz-seed 1` and the check by hand needs the same flag.
 
 The script does not touch `src/`, `pins.json`, deployment scripts or deployment records, and it does not refresh `docs/GAS.md` (receipt-level flow numbers from the client e2e). All numbers it writes are local forge runs.
+
+## CI gas check
+
+The `gas-snapshot` job in `.github/workflows/ci.yml` runs plain `forge snapshot --check` on every pull request, with forge pinned to the release that wrote the file (v1.10.1). A gas change in any test shows as "Diff in <test>" lines and fails the job. Withdraw and register have fixed-input entries (`test/gas/WithdrawRegisterGas.t.sol`: delegate, permit and Permit2 withdraw, register), so their lines move only when those calls cost more or less. Adding or removing any test changes the snapshot too (new entries, and the fuzz inputs of other suites can shift with it), so a pull request that touches tests regenerates `.gas-snapshot` with `forge snapshot` or this script and commits it.

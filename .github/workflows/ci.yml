@@ -31,6 +31,24 @@ jobs:
       - name: Build matches pins.json
         run: scripts/pins-check.sh
 
+  gas-snapshot:
+    # Gas regression check: .gas-snapshot must match a fresh `forge snapshot` (fuzz seed fixed in foundry.toml).
+    # On a mismatch forge prints "Diff in <test>: ..." for every changed entry and the job fails; regenerate with
+    # `forge snapshot` (or scripts/post-merge-refresh.sh) and commit the file. Withdraw and register have their own
+    # fixed-input entries: WithdrawRegisterGasTest and WithdrawDelegateGasTest (test/gas/).
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          # gas numbers can move between forge releases; the snapshot was written with this one
+          version: v1.10.1
+      # fork tests are skipped unless MAINNET_FORK_RPC_URL is set, so they have no snapshot entry
+      - run: forge snapshot --check
+
   client:
     runs-on: ubuntu-latest
     timeout-minutes: 15
