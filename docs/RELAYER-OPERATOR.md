@@ -89,6 +89,7 @@ one line saying that `MAX_GAS` is ignored. It also reads these names, listed in 
 | `WATCH_MAX_GAS` | [`2000000`] Gas limit cap for watcher transactions; an estimate above it is not sent. `MAX_GAS` is not read. |
 | `URGENT_MAX_FEE_GWEI` | [`300`] Gas price cap used in the last `urgentSec` (600 s, `DEFAULT_WATCHER_CONFIG`) before the deadline. |
 | `LOOKBACK_BLOCKS` | [`600`] Blocks scanned back on start. |
+| `START_BLOCK` | [unset] First block of the first scan, inclusive. When set, `LOOKBACK_BLOCKS` is ignored. Use the value the watcher printed when it last stopped (section 4). A value above the current head is retried with backoff until the head reaches it. Must be a whole number of 0 or more. |
 | `CHUNK_BLOCKS` | [`500`] Largest block range per `getLogs` call. |
 | `POLL_MS` | [`4000`] Poll interval. |
 | `EXECUTE` | [`1`] `0` means only rebut, never relay a challenged withdrawal. |
@@ -132,6 +133,31 @@ one of `rebutted`, `executed`, `expired`, `fatal` or `stopped`.
 
 `SIGINT` and `SIGTERM` stop the scan loop and wait for open jobs before exit. Keep the watcher running for as long
 as the relayer is registered, including the unbonding period (section 5).
+
+### Restarting without a gap: `START_BLOCK`
+
+On `SIGINT` or `SIGTERM`, after the open jobs are done, the watcher prints one line:
+
+```text
+[challenge-watcher] resume with START_BLOCK=<block>
+```
+
+`<block>` is the next block the scan would have read, or the block of the earliest challenge whose job had not
+closed or ended as `stopped`, whichever is lower. Every block below it has been scanned and every challenge in those
+blocks reached an outcome other than `stopped`. The line is missing if the watcher stopped before its first scan; in
+that case reuse the previous value. The watcher does not write the value to a file. Copy it into `client/.env` (or
+pass it on the command line) before the next start:
+
+```bash
+START_BLOCK=<block> npm run watch
+```
+
+Without `START_BLOCK` the watcher starts `LOOKBACK_BLOCKS` (600) blocks behind the head. If it was down for longer
+than that, challenges in the missed blocks are not seen, so set `START_BLOCK` after any longer stop. A `START_BLOCK`
+that is too low only costs extra `getLogs` calls (`CHUNK_BLOCKS` per call); challenges that were already rebutted,
+executed or are past their deadline are logged again as `challenge received` and close without a transaction.
+Remove or update the line once the watcher has caught up, since a stale value makes the next start rescan from that
+block.
 
 ## 5. Bonding and unbonding on Sepolia
 
@@ -225,7 +251,8 @@ Server (`RelayServer` in `client/src/server.ts`):
 - a promise chain that sends live transactions one at a time.
 
 Watcher (`ChallengeWatcher` in `client/src/watcher.ts`): the next block to scan, a map of open challenge jobs and
-a map of finished outcomes. On start it scans back `LOOKBACK_BLOCKS` from the head.
+a map of finished outcomes. On start it scans from `START_BLOCK` when set, else `LOOKBACK_BLOCKS` back from the
+head. On stop it prints the `START_BLOCK` value for the next run (section 4) but does not store it.
 
 Files written by other scripts, not by the server or the watcher: `script/DeploySepolia.s.sol` writes the
 deployment file (`deployments/sepolia.json` by default), and `client/scripts/smoke-sepolia.ts` rewrites
