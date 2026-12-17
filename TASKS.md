@@ -50,7 +50,7 @@ Required checks for every task: `git submodule update --init --recursive`, `forg
 
 ## T5: README note on which branch carries the mainnet launch
 
-- Status: open
+- Status: in progress (PR #TBD)
 - Why: the repository default branch on GitHub is `feat/withdraw-to-privacy-pool` (last commit 8 Dec 2026), while the mainnet v2 code, CI and CLAUDE.md are on `mainnet-kit`. A reader who clones the default branch gets older code without CI.
 - Do: add one or two sentences at the top of README.md on `mainnet-kit` saying that the mainnet launch code lives on `mainnet-kit`. Do not change repository settings.
 - Acceptance criteria:
