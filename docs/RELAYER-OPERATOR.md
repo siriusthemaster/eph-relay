@@ -177,18 +177,30 @@ Unbonding is two calls on `RelayerRegistry` from the relayer address:
 ### Script: `script/exit-sepolia.sh`
 
 `script/exit-sepolia.sh` sends these two calls with `cast`. It is Sepolia only: it stops unless
-`cast chain-id` returns `11155111`. It reads `RPC_URL`, `REGISTRY` and `RELAYER_PRIVATE_KEY` from the environment
-(the same names as `client/.env.example`) and never prints the key. Run it from the repository root:
+`cast chain-id` returns `11155111`. It reads `RPC_URL` and `REGISTRY` from the environment (the same names as
+`client/.env.example`) and one signer, and never prints the key. Run it from the repository root.
+
+Keystore signer (preferred): the key stays in an encrypted `cast` keystore and is never on a command line.
+Import the relayer key once, then name the keystore in `RELAYER_ACCOUNT`:
 
 ```bash
+cast wallet import relayer --interactive   # asks for the key and a password; writes ~/.foundry/keystores/relayer
 set -a; . client/.env; set +a
+export RELAYER_ACCOUNT=relayer
 script/exit-sepolia.sh status     # read only: bond, exitAt, registered, ejected, block time
 script/exit-sepolia.sh request    # requestExit(); refuses if not registered or already exiting
 script/exit-sepolia.sh withdraw   # withdrawBond(); refuses before exitAt
 ```
 
-The key is handed to `cast send` with `--private-key`, so it is visible in the local process list while `cast`
-runs. Use a testnet-only key on a machine you control.
+The script passes `--account "$RELAYER_ACCOUNT"` to `cast wallet address` and `cast send`, and unsets
+`RELAYER_PRIVATE_KEY` in its own environment first, so neither the command line nor the environment of the `cast`
+processes holds the key. `cast` asks for the keystore password on the terminal (once for the address, once per
+`cast send`). To avoid the prompts, set `ETH_PASSWORD` to the path of a file that holds the password (not the
+password itself); keep that file readable only by you.
+
+Private key signer (fallback): when `RELAYER_ACCOUNT` is unset, the script uses `RELAYER_PRIVATE_KEY` and hands it
+to `cast` with `--private-key`, so it is visible in the local process list while `cast` runs. Use a testnet-only
+key on a machine you control. The `status` line `signer` shows which mode is in use.
 
 ## 6. What the processes log
 
