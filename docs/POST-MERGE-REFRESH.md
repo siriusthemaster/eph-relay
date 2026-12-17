@@ -2,7 +2,7 @@
 
 Three files hold numbers that only hold for the commit they were measured on:
 
-- `.gas-snapshot` (gas per test from `forge snapshot --fuzz-seed 1`). Any new test, removed test or change in fuzz runs changes it.
+- `.gas-snapshot` (gas per test from `forge snapshot`, with the fuzz seed fixed in `foundry.toml`). Any new test, removed test or change in fuzz runs changes it.
 - The README line "forge test runs N tests (checked D), including I invariant properties. S more mainnet fork tests are skipped".
 - The per-contract tables in `docs/GAS-SNAPSHOT.md` (Min, Avg, Median, Max, Calls per function, from the forge gas report for the contracts in `gas_reports`). Any new test that calls one of those contracts changes them.
 
@@ -16,12 +16,12 @@ scripts/post-merge-refresh.sh --check    # changes nothing, exits 1 if any of th
 
 What the script does:
 
-1. `forge build`, then one `forge snapshot --fuzz-seed 1 --gas-report` run with `MAINNET_FORK_RPC_URL` unset (fork tests stay skipped). The snapshot goes to a temp file first; if any test fails, nothing in the checkout changes.
+1. `forge build`, then one `forge snapshot --gas-report` run with `MAINNET_FORK_RPC_URL` unset (fork tests stay skipped). The snapshot goes to a temp file first; if any test fails, nothing in the checkout changes.
 2. Reads N (passed), S (skipped) from the forge summary line and I from the `[PASS] invariant_...` lines of the same run.
 3. Turns the gas report of the same run into the markdown tables of `docs/GAS-SNAPSHOT.md`. Everything from the first `### ` heading to the end of that file is generated; the text above it is kept, except the `- Source:` line, which gets the check date when the tables change. If the file does not exist (a branch without C-080), it is skipped.
 4. Writes `.gas-snapshot` if it differs, rewrites the README numbers (with today's date) only if a number changed, and rewrites the tables only if a table line changed.
-5. Runs `forge snapshot --fuzz-seed 1 --gas-report --check` a second time to prove the written snapshot and tables repeat. (`--gas-report` does not change the snapshot values; checked locally.)
+5. Runs `forge snapshot --gas-report --check` a second time to prove the written snapshot and tables repeat. (`--gas-report` does not change the snapshot values; checked locally.)
 
-Use the same seed when checking by hand: `forge snapshot --fuzz-seed 1 --check`. Without a fixed seed the fuzz gas averages move between runs and the check fails.
+The fuzz seed is fixed in `foundry.toml` (`[profile.default.fuzz] seed = "0x1"`), so the plain command works by hand: `forge snapshot --check`. Do not add `--fuzz-seed 1`: a seed on the command line replaces the configured one and gives other fuzz inputs, so the fuzz entries differ and the check fails. If `foundry.toml` has no seed, the script falls back to `--fuzz-seed 1` and the check by hand needs the same flag.
 
 The script does not touch `src/`, `pins.json`, deployment scripts or deployment records, and it does not refresh `docs/GAS.md` (receipt-level flow numbers from the client e2e). All numbers it writes are local forge runs.

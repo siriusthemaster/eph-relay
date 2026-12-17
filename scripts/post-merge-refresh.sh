@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Refresh the files that go stale when test branches merge:
-#   .gas-snapshot   regenerated with `forge snapshot --fuzz-seed 1`
+#   .gas-snapshot   regenerated with `forge snapshot` (fuzz seed from foundry.toml)
 #   README.md       the "forge test runs N tests (checked D), including I invariant
 #                   properties. S more mainnet fork tests are skipped" line
 #   docs/GAS-SNAPSHOT.md
@@ -12,14 +12,24 @@
 #   scripts/post-merge-refresh.sh --check    change nothing; exit 1 if any file is stale
 #
 # All numbers come from one local forge run (forge snapshot --gas-report) on the
-# current checkout. If docs/GAS-SNAPSHOT.md is absent it is skipped. The fixed
-# fuzz seed makes fuzz gas repeat, so `forge snapshot --fuzz-seed 1 --check`
-# passes on the result. Fork tests stay skipped: MAINNET_FORK_RPC_URL is unset
-# for the run. The script never touches src/, pins.json, deployments or scripts.
+# current checkout. If docs/GAS-SNAPSHOT.md is absent it is skipped. The fuzz
+# seed is the one in foundry.toml ([profile.default.fuzz] seed), so a bare
+# `forge snapshot --check` passes on the result; without a seed there the
+# script falls back to --fuzz-seed 1. Fork tests stay skipped: MAINNET_FORK_RPC_URL
+# is unset for the run. The script never touches src/, pins.json, deployments or
+# scripts.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SEED=1
+# The seed under [profile.default.fuzz] and `--fuzz-seed 1` give different (each
+# repeatable) fuzz inputs, so use the configured seed whenever there is one.
+if awk '/^\[/ { s = ($0 == "[profile.default.fuzz]") } s && /^seed *=/ { f = 1 } END { exit !f }' foundry.toml; then
+  seed_flag=""
+  seed_desc="the foundry.toml seed"
+else
+  seed_flag="--fuzz-seed 1"
+  seed_desc="--fuzz-seed 1"
+fi
 SNAP=.gas-snapshot
 README=README.md
 GASDOC=docs/GAS-SNAPSHOT.md
@@ -71,7 +81,7 @@ mode=write
 case "${1:-}" in
   "") ;;
   --check) mode=check ;;
-  -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
   *) echo "unknown argument: $1 (use --check or no argument)" >&2; exit 2 ;;
 esac
 
@@ -96,7 +106,7 @@ fi
 
 # Run the suite once, writing the snapshot to a temp file. A failing test stops
 # the script before anything in the checkout is changed.
-if ! env -u MAINNET_FORK_RPC_URL forge snapshot --fuzz-seed "$SEED" --gas-report --snap "$tmp/snap" >"$tmp/out" 2>&1; then
+if ! env -u MAINNET_FORK_RPC_URL forge snapshot $seed_flag --gas-report --snap "$tmp/snap" >"$tmp/out" 2>&1; then
   tail -n 40 "$tmp/out" >&2
   echo "forge snapshot failed; nothing changed" >&2
   exit 1
@@ -119,6 +129,7 @@ if [ "$failed" != 0 ]; then
   exit 1
 fi
 
+echo "fuzz seed: $seed_desc"
 echo "forge: $passed passed, $failed failed, $skipped skipped; invariant properties: $invariants"
 
 # Compare (or rewrite) the README numbers. The date is only changed in write
@@ -215,12 +226,12 @@ else
 fi
 
 # Prove the written snapshot and tables hold on a second run.
-env -u MAINNET_FORK_RPC_URL forge snapshot --fuzz-seed "$SEED" --gas-report --check >"$tmp/check" 2>&1 || {
+env -u MAINNET_FORK_RPC_URL forge snapshot $seed_flag --gas-report --check >"$tmp/check" 2>&1 || {
   tail -n 40 "$tmp/check" >&2
-  echo "forge snapshot --fuzz-seed $SEED --check failed on the second run" >&2
+  echo "forge snapshot --check ($seed_desc) failed on the second run" >&2
   exit 1
 }
-echo "forge snapshot --fuzz-seed $SEED --check: passed"
+echo "forge snapshot --check ($seed_desc): passed"
 if [ -f "$GASDOC" ]; then
   gas_tables "$tmp/check" >"$tmp/tables2"
   first=$(grep -n '^### ' "$GASDOC" | head -n 1 | cut -d: -f1)

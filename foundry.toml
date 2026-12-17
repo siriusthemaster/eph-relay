@@ -19,6 +19,11 @@ gas_reports = ["StealthForwarder", "RelayerRegistry", "GasTank", "RelayerParams"
 
 [profile.default.fuzz]
 runs = 512
+# Fixed seed: fuzz (and invariant) inputs repeat run to run, so fuzz gas in
+# .gas-snapshot repeats and a bare `forge snapshot --check` is a stable gate.
+# Runs and depth are unchanged. For a run with fresh inputs pass a seed on the
+# command line, which overrides this one: forge test --fuzz-seed "$RANDOM".
+seed = "0x1"
 
 [profile.default.invariant]
 runs = 64
