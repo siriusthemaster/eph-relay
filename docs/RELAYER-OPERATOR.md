@@ -76,15 +76,17 @@ receipt before it answers.
 
 ### Challenge watcher (`client/scripts/watch-challenges.ts`)
 
-The watcher reads `RPC_URL`, `FORWARDER`, `REGISTRY`, `TANK`, `RELAYER_PRIVATE_KEY`, `MIN_FEE_BPS`, `MAX_GAS`,
-`MAX_FEE_GWEI` and `ALLOW_MAINNET` with the same meaning as above (its `MAX_GAS` default is `2000000`, the gas
-limit cap for a rebuttal transaction; when the watcher shares `client/.env` with the server, the server's
-`MAX_GAS=1500000` line applies to it too). It also reads these names, listed in the watcher block of
+The watcher reads `RPC_URL`, `FORWARDER`, `REGISTRY`, `TANK`, `RELAYER_PRIVATE_KEY`, `MIN_FEE_BPS`,
+`MAX_FEE_GWEI` and `ALLOW_MAINNET` with the same meaning as above. It does not read `MAX_GAS`: that is the
+server's cap, and the watcher has its own `WATCH_MAX_GAS`, so the server's `MAX_GAS=1500000` line in a shared
+`client/.env` no longer lowers the watcher cap. If `MAX_GAS` is set and `WATCH_MAX_GAS` is not, the watcher logs
+one line saying that `MAX_GAS` is ignored. It also reads these names, listed in the watcher block of
 `client/.env.example`:
 
 | name | meaning |
 |---|---|
 | `PARAMS` | Required. RelayerParams address (`params` in `deployments/sepolia.json`). |
+| `WATCH_MAX_GAS` | [`2000000`] Gas limit cap for watcher transactions; an estimate above it is not sent. `MAX_GAS` is not read. |
 | `URGENT_MAX_FEE_GWEI` | [`300`] Gas price cap used in the last `urgentSec` (600 s, `DEFAULT_WATCHER_CONFIG`) before the deadline. |
 | `LOOKBACK_BLOCKS` | [`600`] Blocks scanned back on start. |
 | `CHUNK_BLOCKS` | [`500`] Largest block range per `getLogs` call. |

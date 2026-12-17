@@ -5,7 +5,7 @@
  *   RELAYER_PRIVATE_KEY=... npx tsx scripts/watch-challenges.ts
  *
  * The key is read from the environment only and is never logged. Mainnet (chain 1) additionally needs
- * ALLOW_MAINNET=1, so a test config cannot sign there by accident. Optional caps: MAX_GAS, MAX_FEE_GWEI,
+ * ALLOW_MAINNET=1, so a test config cannot sign there by accident. Optional caps: WATCH_MAX_GAS, MAX_FEE_GWEI,
  * URGENT_MAX_FEE_GWEI, LOOKBACK_BLOCKS, CHUNK_BLOCKS, POLL_MS, EXECUTE=0 (only rebut, never relay).
  */
 import { createPublicClient, createWalletClient, http, isAddress, parseGwei, type Address, type Hex, type PublicClient } from "viem";
@@ -13,6 +13,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { mainnet, sepolia } from "viem/chains";
 import { Relayer } from "../src/relayer.js";
 import { ChallengeWatcher, viemOps } from "../src/watcher.js";
+import { watcherMaxGas } from "./watch-env.js";
 
 const env = (k: string, d?: string) => {
   const v = process.env[k] ?? d;
@@ -27,6 +28,8 @@ const addr = (k: string) => {
 
 async function main() {
   const rpc = env("RPC_URL");
+  const gasCap = watcherMaxGas(process.env);
+  if (gasCap.note) console.log(`[challenge-watcher] ${gasCap.note}`);
   const probe = createPublicClient({ transport: http(rpc) });
   const id = await probe.getChainId();
   if (id === 1 && process.env.ALLOW_MAINNET !== "1") throw new Error("chain 1: set ALLOW_MAINNET=1 to run on mainnet");
@@ -44,7 +47,7 @@ async function main() {
     keepLogs: false,
   });
   const w = new ChallengeWatcher(viemOps(relayer, addr("PARAMS"), { onExecutable: env("EXECUTE", "1") !== "0" }), {
-    maxGas: BigInt(env("MAX_GAS", "2000000")),
+    maxGas: gasCap.maxGas,
     maxFeePerGasCap: parseGwei(env("MAX_FEE_GWEI", "50")),
     urgentMaxFeePerGasCap: parseGwei(env("URGENT_MAX_FEE_GWEI", "300")),
     lookbackBlocks: BigInt(env("LOOKBACK_BLOCKS", "600")),

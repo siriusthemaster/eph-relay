@@ -128,7 +128,7 @@ See docs/MAINNET_KIT.md and script/mainnet/. Deploy script: script/DeployMainnet
 its window plus `LATE_GRACE` ends: while the withdrawal is executable it relays it (the honest answer); once it
 is not (stealth drained, permit or delegation revoked) it posts `proveUnexecutable`, so the bond cannot be
 slashed. Transient RPC errors are retried with capped exponential backoff and jitter, the gas limit is capped
-(`MAX_GAS`), and the gas price is capped (`MAX_FEE_GWEI`), with a higher cap only in the last 10 minutes
+(`WATCH_MAX_GAS`, separate from the server's `MAX_GAS`), and the gas price is capped (`MAX_FEE_GWEI`), with a higher cap only in the last 10 minutes
 (`URGENT_MAX_FEE_GWEI`). Run it with `npm run watch` in `client/` (see `client/scripts/watch-challenges.ts`;
 chain 1 needs `ALLOW_MAINNET=1`). Tests: `client/test/watcher.test.ts` (state machine) and
 `client/test/watcher.anvil.test.ts` (real contracts on a local anvil).
