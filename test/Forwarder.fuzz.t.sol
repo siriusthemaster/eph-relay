@@ -1,95 +1,17 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
-import {Base} from "./Base.t.sol";
-import {RelayerParams} from "../src/RelayerParams.sol";
-import {StealthForwarder, Sponsor} from "../src/StealthForwarder.sol";
+import {ForwarderFuzzHarness, TwoInOneTx} from "./ForwarderFuzzHarness.sol";
+import {StealthForwarder} from "../src/StealthForwarder.sol";
 import {ECDSA} from "../src/lib/ECDSA.sol";
 
-/// @notice Runs two withdrawals from one transaction (one external call into this helper).
-contract TwoInOneTx {
-    function run(
-        StealthForwarder f,
-        StealthForwarder.Withdrawal calldata a,
-        bytes calldata sa,
-        StealthForwarder.Withdrawal calldata b,
-        bytes calldata sb,
-        StealthForwarder.Pull calldata p
-    ) external {
-        Sponsor memory none;
-        f.withdraw(a, sa, p, 0, none);
-        f.withdraw(b, sb, p, 0, none);
-    }
-}
-
 /// @notice Fuzz tests for the withdrawal rules in StealthForwarder._withdraw and the digest in hashWithdrawal.
-///         All tests use the EIP-7702 delegate pull, so no per-test permit signature is needed and only the
-///         forwarder's own rules decide whether a call goes through. `isolate = true` in foundry.toml makes every
-///         top-level call its own transaction, so the transient once-per-tx flag resets between calls.
-contract ForwarderFuzzTest is Base {
-    uint256 constant N_FIELDS = 10;
-
-    function setUp() public override {
-        super.setUp();
-        vm.signAndAttachDelegation(address(delegate), stealthPk);
-    }
-
-    function _bps() internal view returns (uint256) {
-        return params.get(RelayerParams.Param.MAX_FEE_BPS);
-    }
-
-    function _call(address by, StealthForwarder.Withdrawal memory w, bytes memory sig, uint256 fee)
-        internal
-        returns (bool ok, bytes memory ret)
-    {
-        vm.prank(by);
-        (ok, ret) = address(fwd).call(abi.encodeCall(fwd.withdraw, (w, sig, _delegatePull(), fee, _noSponsor())));
-    }
-
-    function _selector(bytes memory ret) internal pure returns (bytes4 sel) {
-        if (ret.length < 4) return bytes4(0);
-        assembly {
-            sel := mload(add(ret, 32))
-        }
-    }
-
-    /// @dev Returns w with exactly one field changed to a different value (XOR with a non-zero delta).
-    function _flip(StealthForwarder.Withdrawal memory w, uint256 field, uint256 seed)
-        internal
-        pure
-        returns (StealthForwarder.Withdrawal memory m)
-    {
-        m = StealthForwarder.Withdrawal(
-            w.stealth,
-            w.token,
-            w.amount,
-            w.recipient,
-            w.maxFee,
-            w.nonce,
-            w.notBefore,
-            w.deadline,
-            w.exclusiveRelayer,
-            w.exclusiveUntil
-        );
-        uint256 d = seed == 0 ? 1 : seed;
-        uint160 da = uint160(d) == 0 ? 1 : uint160(d);
-        uint64 d64 = uint64(d) == 0 ? 1 : uint64(d);
-        field = field % N_FIELDS;
-        if (field == 0) m.stealth = address(uint160(w.stealth) ^ da);
-        else if (field == 1) m.token = address(uint160(w.token) ^ da);
-        else if (field == 2) m.amount = w.amount ^ d;
-        else if (field == 3) m.recipient = address(uint160(w.recipient) ^ da);
-        else if (field == 4) m.maxFee = w.maxFee ^ d;
-        else if (field == 5) m.nonce = w.nonce ^ d;
-        else if (field == 6) m.notBefore = w.notBefore ^ d64;
-        else if (field == 7) m.deadline = w.deadline ^ d64;
-        else if (field == 8) m.exclusiveRelayer = address(uint160(w.exclusiveRelayer) ^ da);
-        else m.exclusiveUntil = w.exclusiveUntil ^ d64;
-    }
-
+///         Helpers live in ForwarderFuzzHarness. Every fuzz test runs at least 1,000 cases (inline forge-config).
+contract ForwarderFuzzTest is ForwarderFuzzHarness {
     // ------------------------------------------------------------ 1. fee caps
 
     /// @notice Any fee above maxFee or above the MAX_FEE_BPS share reverts FeeTooHigh; anything else passes.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_feeCap(uint256 amount, uint256 maxFee, uint256 fee) public {
         amount = bound(amount, 1, 50_000e18);
         maxFee = bound(maxFee, 0, amount);
@@ -111,6 +33,7 @@ contract ForwarderFuzzTest is Base {
     }
 
     /// @notice The largest fee both caps allow passes; one unit more reverts FeeTooHigh.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_feeAtExactBound(uint256 amount, uint256 maxFee) public {
         amount = bound(amount, 1, 50_000e18);
         maxFee = bound(maxFee, 0, amount);
@@ -133,6 +56,7 @@ contract ForwarderFuzzTest is Base {
     // ------------------------------------------------------------ 2. time window
 
     /// @notice Before notBefore reverts NotYet, after deadline reverts Expired, inside [notBefore, deadline] passes.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_timeWindow(uint256 startOffset, uint256 length, uint256 at) public {
         uint256 t0 = _now();
         startOffset = bound(startOffset, 0, 30 days);
@@ -154,6 +78,7 @@ contract ForwarderFuzzTest is Base {
     }
 
     /// @notice A window that closes before it opens can never execute.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_invertedWindowNeverExecutes(uint256 notBefore, uint256 deadline, uint256 at) public {
         uint256 t0 = _now();
         notBefore = bound(notBefore, t0 + 1, t0 + 30 days);
@@ -173,6 +98,7 @@ contract ForwarderFuzzTest is Base {
     // ------------------------------------------------------------ 3. exclusivity
 
     /// @notice Another caller reverts Exclusive strictly before exclusiveUntil and passes from exclusiveUntil on.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_exclusivity_otherCaller(address caller, uint256 window, uint256 at) public {
         vm.assume(caller != relayer && caller != address(0));
         uint256 t0 = _now();
@@ -190,6 +116,7 @@ contract ForwarderFuzzTest is Base {
     }
 
     /// @notice The exclusive relayer itself is never blocked by the window.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_exclusivity_exclusiveRelayerAlwaysPasses(uint256 window, uint256 at) public {
         uint256 t0 = _now();
         window = bound(window, 0, 7 days);
@@ -207,6 +134,7 @@ contract ForwarderFuzzTest is Base {
     }
 
     /// @notice exclusiveRelayer == address(0) means no exclusivity, whatever exclusiveUntil says.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_exclusivity_zeroRelayerIsOpen(address caller, uint64 exclusiveUntil) public {
         vm.assume(caller != address(0));
         StealthForwarder.Withdrawal memory w = _w(address(plain), 100e6, 0);
@@ -219,6 +147,7 @@ contract ForwarderFuzzTest is Base {
     // ------------------------------------------------------------ 4. replay and once per transaction
 
     /// @notice A withdrawal that ran once reverts AlreadyExecuted for any later caller at any later time.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_replay(uint256 nonce, address second, uint256 later) public {
         vm.assume(second != address(0));
         StealthForwarder.Withdrawal memory w = _w(address(plain), 100e6, 0);
@@ -239,6 +168,7 @@ contract ForwarderFuzzTest is Base {
     }
 
     /// @notice Two withdrawals in one transaction revert OneWithdrawalPerTx, whatever their nonces (also when equal).
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_oneWithdrawalPerTx(uint256 nonceA, uint256 nonceB) public {
         StealthForwarder.Withdrawal memory a = _w(address(plain), 100e6, 0);
         StealthForwarder.Withdrawal memory b = _w(address(plain), 100e6, 0);
@@ -256,6 +186,7 @@ contract ForwarderFuzzTest is Base {
     // ------------------------------------------------------------ 5. digest binding
 
     /// @notice hashWithdrawal is the EIP-712 digest of all ten fields under this forwarder's domain.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_hashMatchesEip712(StealthForwarder.Withdrawal memory w) public view {
         bytes32 structHash = keccak256(
             abi.encode(
@@ -285,12 +216,14 @@ contract ForwarderFuzzTest is Base {
     }
 
     /// @notice Changing any single field changes the digest.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_everyFieldIsBound(StealthForwarder.Withdrawal memory w, uint256 field, uint256 seed) public view {
         StealthForwarder.Withdrawal memory m = _flip(w, field, seed);
         assertTrue(fwd.hashWithdrawal(m) != fwd.hashWithdrawal(w));
     }
 
     /// @notice The same withdrawal hashes differently on another chain id and on another forwarder.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_chainAndContractBound(StealthForwarder.Withdrawal memory w, uint64 otherChain) public {
         vm.assume(otherChain != block.chainid && otherChain != 0);
         bytes32 here = fwd.hashWithdrawal(w);
@@ -304,6 +237,7 @@ contract ForwarderFuzzTest is Base {
 
     /// @notice A stealth signature over withdrawal A never authorizes a withdrawal B that differs in one field.
     ///         B is kept inside the time, fee and exclusivity rules so the signature check is what rejects it.
+    /// forge-config: default.fuzz.runs = 1000
     function testFuzz_signatureDoesNotTransfer(uint256 field, uint256 seed) public {
         StealthForwarder.Withdrawal memory a = _w(address(plain), 100e6, 1e6);
         a.nonce = seed;
@@ -337,5 +271,36 @@ contract ForwarderFuzzTest is Base {
         assertTrue(sel == StealthForwarder.BadSigner.selector || sel == ECDSA.BadSignature.selector);
         assertEq(fwd.executedAt(fwd.hashWithdrawal(b)), 0);
         assertEq(plain.balanceOf(recipient), 0);
+    }
+
+    // ------------------------------------------------------------ 7. replay does not depend on fee, pull or caller
+
+    /// @notice Once a withdrawal ran, a replay is rejected with AlreadyExecuted whatever fee (inside the caps), pull
+    ///         mode, pull payload or caller the replayer picks. The digest binds none of those, so replay protection
+    ///         must not depend on them either.
+    /// forge-config: default.fuzz.runs = 1000
+    function testFuzz_replayAnyFeeAnyPull(uint256 fee, uint8 mode, bytes32 junk, address second) public {
+        vm.assume(second != address(0));
+        StealthForwarder.Withdrawal memory w = _w(address(plain), 100e6, 3e6);
+        bytes memory sig = _signW(w);
+        vm.prank(relayer);
+        bytes32 d = fwd.withdraw(w, sig, _delegatePull(), 1e6, _noSponsor());
+        uint256 stealthAfter = plain.balanceOf(stealth);
+
+        fee = bound(fee, 0, 3e6);
+        StealthForwarder.Pull memory p;
+        p.mode = StealthForwarder.Mode(bound(mode, 0, 2));
+        p.permitDeadline = uint256(junk);
+        p.r = junk;
+        p.s = junk;
+        p.permit2Nonce = uint256(junk);
+        p.permit2Signature = abi.encodePacked(junk, junk, uint8(27));
+        vm.expectRevert(StealthForwarder.AlreadyExecuted.selector);
+        vm.prank(second);
+        fwd.withdraw(w, sig, p, fee, _noSponsor());
+        (uint64 at, address by) = fwd.executions(d);
+        assertEq(at, _now());
+        assertEq(by, relayer, "first executor kept");
+        assertEq(plain.balanceOf(stealth), stealthAfter, "nothing pulled on replay");
     }
 }
