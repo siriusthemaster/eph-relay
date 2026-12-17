@@ -2,6 +2,8 @@
 
 Relayer network and gas tank for ephemeral stealth withdrawals. eph-relay v2 is live on Ethereum mainnet since 13 Dec 2026, 21:19 CET. Activation tx: [0xd10f39f3f441579d2d9a9db3ce2367dfc873438d315fba4835576adc2b798f34](https://etherscan.io/tx/0xd10f39f3f441579d2d9a9db3ce2367dfc873438d315fba4835576adc2b798f34) (block 26623684). ETH credits are live. Independent review is being scoped, not done yet.
 
+The mainnet launch code, CI and contributor rules live on the `mainnet-kit` branch. Older branches such as `feat/withdraw-to-privacy-pool` carry earlier code without CI; clone or check out `mainnet-kit` to get what is deployed.
+
 **For wallet integrators**
 
 A stealth address that received tokens but no ETH has no gas to move them. With eph-relay it can withdraw those tokens with zero ETH on the address: the stealth key signs the withdrawal once, off chain, and a bonded relayer submits it and pays the gas. No funding transaction is needed, so nothing links the stealth address back to the user's main wallet. The forwarder never holds user funds.
