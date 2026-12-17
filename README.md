@@ -17,7 +17,7 @@ git clone --recurse-submodules https://github.com/siriusthemaster/eph-relay
 cd eph-relay
 forge build
 forge test
-cd client && npm install && npx tsx --test test/*.test.ts
+cd client && npm install && npm test
 ```
 
 **Security / disclosure**
@@ -98,11 +98,11 @@ Launch state: ETH credits are live since 13 Dec 2026, 21:19 CET, when the timelo
 forge build
 forge test
 cd client && npm install
-npx tsx --test test/*.test.ts
+npm test
 npx tsx scripts/e2e-anvil.ts
 ```
 
-forge test runs 183 tests (checked 13 Dec 2026), including 3 invariant properties. 3 more mainnet fork tests are skipped unless MAINNET_FORK_RPC_URL is set. The client tests check signing. The e2e script does a full local run on anvil (Prague rules) and writes docs/GAS.md.
+forge test runs 238 tests (checked 17 Dec 2026), including 8 invariant properties. 3 more mainnet fork tests are skipped unless MAINNET_FORK_RPC_URL is set. The client tests check signing. npm test first runs forge build in the repo root if a Foundry artifact the tests load is missing (client/scripts/ensure-artifacts.ts). The e2e script does a full local run on anvil (Prague rules) and writes docs/GAS.md.
 
 The end-to-end script starts its own anvil and generates fresh keys for every actor. It reads no keystore and touches no public network.
 
