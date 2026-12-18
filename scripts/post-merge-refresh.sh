@@ -15,7 +15,9 @@
 # current checkout. If docs/GAS-SNAPSHOT.md is absent it is skipped. The fuzz
 # seed is the one in foundry.toml ([profile.default.fuzz] seed), so a bare
 # `forge snapshot --check` passes on the result; without a seed there the
-# script falls back to --fuzz-seed 1. Fork tests stay skipped: MAINNET_FORK_RPC_URL
+# script falls back to --fuzz-seed 1. Every snapshot run uses -j 4: forge splits
+# each fuzz campaign across workers from the job count, so the fuzz entries only
+# match the CI check (`forge snapshot --check -j 4`) with the same count. Fork tests stay skipped: MAINNET_FORK_RPC_URL
 # is unset for the run. The script never touches src/, pins.json, deployments or
 # scripts.
 set -euo pipefail
@@ -95,6 +97,9 @@ if [ -f "$GASDOC" ] && ! grep -q '^### ' "$GASDOC"; then
   exit 1
 fi
 
+# Same job count as the CI gas-snapshot job; the fuzz inputs depend on it.
+jobs_flag="-j 4"
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -106,7 +111,7 @@ fi
 
 # Run the suite once, writing the snapshot to a temp file. A failing test stops
 # the script before anything in the checkout is changed.
-if ! env -u MAINNET_FORK_RPC_URL forge snapshot $seed_flag --gas-report --snap "$tmp/snap" >"$tmp/out" 2>&1; then
+if ! env -u MAINNET_FORK_RPC_URL forge snapshot $seed_flag $jobs_flag --gas-report --snap "$tmp/snap" >"$tmp/out" 2>&1; then
   tail -n 40 "$tmp/out" >&2
   echo "forge snapshot failed; nothing changed" >&2
   exit 1
@@ -226,7 +231,7 @@ else
 fi
 
 # Prove the written snapshot and tables hold on a second run.
-env -u MAINNET_FORK_RPC_URL forge snapshot $seed_flag --gas-report --check >"$tmp/check" 2>&1 || {
+env -u MAINNET_FORK_RPC_URL forge snapshot $seed_flag $jobs_flag --gas-report --check >"$tmp/check" 2>&1 || {
   tail -n 40 "$tmp/check" >&2
   echo "forge snapshot --check ($seed_desc) failed on the second run" >&2
   exit 1

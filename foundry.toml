@@ -23,11 +23,14 @@ runs = 512
 # .gas-snapshot repeats and a bare `forge snapshot --check` is a stable gate.
 # Runs and depth are unchanged. For a run with fresh inputs pass a seed on the
 # command line, which overrides this one: forge test --fuzz-seed "$RANDOM".
+# The inputs also depend on the job count (forge splits each campaign across
+# workers from -j, default all cores), so the snapshot is written and checked
+# with -j 4 (C-153); threads = 4 in this file does not change the split.
 seed = "0x1"
-# No source-literal dictionary: with it, the inputs a seed produces depend on
-# every file in the project and on the order forge reads them, so fuzz gas
-# differed between macOS and the Linux CI runner (C-153) and shifted when any
-# test file was added. Values from bytecode and storage are still collected.
+# No source-literal dictionary. With it, the same seed gave different fuzz gas
+# on macOS and on the Linux GitHub runner, and adding any test file moved the
+# fuzz gas of other suites (C-137, C-153). Bytecode and storage values are
+# still collected.
 max_fuzz_dictionary_literals = 0
 
 [profile.default.invariant]

@@ -32,7 +32,7 @@ jobs:
         run: scripts/pins-check.sh
 
   gas-snapshot:
-    # Gas regression check: .gas-snapshot must match a fresh `forge snapshot` (fuzz seed fixed in foundry.toml).
+    # Gas regression check: .gas-snapshot must match a fresh `forge snapshot -j 4` (fuzz seed fixed in foundry.toml).
     # On a mismatch forge prints "Diff in <test>: ..." for every changed entry and the job fails; regenerate with
     # `forge snapshot` (or scripts/post-merge-refresh.sh) and commit the file. Withdraw and register have their own
     # fixed-input entries: WithdrawRegisterGasTest and WithdrawDelegateGasTest (test/gas/).
@@ -46,8 +46,10 @@ jobs:
         with:
           # gas numbers can move between forge releases; the snapshot was written with this one
           version: v1.10.1
-      # fork tests are skipped unless MAINNET_FORK_RPC_URL is set, so they have no snapshot entry
-      - run: forge snapshot --check
+      # fork tests are skipped unless MAINNET_FORK_RPC_URL is set, so they have no snapshot entry.
+      # -j 4: forge splits each fuzz campaign across workers from the job count, so the fuzz entries
+      # repeat only with the same count; the snapshot is written with -j 4 too.
+      - run: forge snapshot --check -j 4
 
   client:
     runs-on: ubuntu-latest
