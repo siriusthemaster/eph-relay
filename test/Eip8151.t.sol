@@ -212,7 +212,10 @@ contract Eip8151Test is Base {
     }
 
     /// @dev Static guard: no gas amount may be written into any call in src/ (call options, literal gas in assembly).
-    function test_source_hasNoHardcodedGas() public view {
+    function test_source_hasNoHardcodedGas() public {
+        // vm.readDir returns absolute paths, so the gas of this scan depends on where the repo is checked out.
+        // Not metered, so its .gas-snapshot entry is the same on every machine.
+        vm.pauseGasMetering();
         _scan("src");
     }
 

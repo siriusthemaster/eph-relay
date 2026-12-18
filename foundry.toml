@@ -24,7 +24,14 @@ runs = 512
 # Runs and depth are unchanged. For a run with fresh inputs pass a seed on the
 # command line, which overrides this one: forge test --fuzz-seed "$RANDOM".
 seed = "0x1"
+# No source-literal dictionary: with it, the inputs a seed produces depend on
+# every file in the project and on the order forge reads them, so fuzz gas
+# differed between macOS and the Linux CI runner (C-153) and shifted when any
+# test file was added. Values from bytecode and storage are still collected.
+max_fuzz_dictionary_literals = 0
 
 [profile.default.invariant]
 runs = 64
 depth = 64
+# Same reason as in [profile.default.fuzz].
+max_fuzz_dictionary_literals = 0
