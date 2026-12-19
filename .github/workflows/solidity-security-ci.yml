@@ -1,0 +1,176 @@
+# Reusable Solidity Security & Formal Verification CI
+# Author: Sirius (@siriusthemaster)
+# Drop into .github/workflows/solidity-security-ci.yml for:
+#   - siriusthemaster/7702-receive
+#   - siriusthemaster/stealth-receive
+#   - siriusthemaster/eph-relay
+
+name: Solidity Security CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+  security-events: write
+
+env:
+  FOUNDRY_PROFILE: default
+
+jobs:
+  foundry-test:
+    name: Foundry Build & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/setup-foundry@v1
+        with:
+          version: nightly
+
+      - name: Detect Foundry directory and run forge test
+        run: |
+          if [ -f foundry.toml ]; then
+            WORKDIR="."
+          elif [ -f contracts/foundry.toml ]; then
+            WORKDIR="contracts"
+          else
+            echo "No foundry.toml found; skipping."
+            exit 0
+          fi
+          cd "$WORKDIR"
+          forge --version
+          forge build --sizes
+          forge test --no-match-test fork -vv
+
+  halmos-symbolic:
+    name: Halmos Symbolic Proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/setup-foundry@v1
+        with:
+          version: nightly
+
+      - name: Set up Python & install Halmos
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Halmos
+        run: pip install --upgrade halmos
+
+      - name: Run Halmos check_* symbolic tests
+        run: |
+          if [ -f foundry.toml ]; then
+            WORKDIR="."
+          elif [ -f contracts/foundry.toml ]; then
+            WORKDIR="contracts"
+          else
+            echo "No foundry.toml found; skipping."
+            exit 0
+          fi
+          cd "$WORKDIR"
+          if grep -rq "function check_" test/; then
+            halmos --match-test "check_" --solver-timeout-assertion 60000 --statistics
+          else
+            echo "No check_* symbolic tests found yet; add tests under test/halmos/."
+          fi
+
+  medusa-fuzz:
+    name: Medusa Parallel Invariant Fuzzing (60s CI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/setup-foundry@v1
+        with:
+          version: nightly
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Install Medusa
+        run: |
+          go install github.com/crytic/medusa@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run Medusa campaign (60s)
+        run: |
+          if [ -f foundry.toml ]; then
+            WORKDIR="."
+          elif [ -f contracts/foundry.toml ]; then
+            WORKDIR="contracts"
+          else
+            echo "No foundry.toml found; skipping."
+            exit 0
+          fi
+          cd "$WORKDIR"
+          if [ -f medusa.json ]; then
+            medusa fuzz --config medusa.json --timeout 60
+          else
+            echo "No medusa.json found in $WORKDIR; skipping Medusa CI campaign."
+          fi
+
+  slither-sarif:
+    name: Slither Static Analysis (SARIF)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/setup-foundry@v1
+        with:
+          version: nightly
+
+      - name: Set up Python & install Slither
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Slither
+        run: pip install --upgrade slither-analyzer
+
+      - name: Run Slither and export SARIF
+        id: slither
+        run: |
+          if [ -f foundry.toml ]; then
+            WORKDIR="."
+          elif [ -f contracts/foundry.toml ]; then
+            WORKDIR="contracts"
+          else
+            echo "has_sarif=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cd "$WORKDIR"
+          forge build
+          slither . --exclude-dependencies --sarif "$GITHUB_WORKSPACE/slither-results.sarif" --fail-high || SLITHER_RC=$?
+          if [ -f "$GITHUB_WORKSPACE/slither-results.sarif" ]; then
+            echo "has_sarif=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_sarif=false" >> "$GITHUB_OUTPUT"
+          fi
+          exit ${SLITHER_RC:-0}
+
+      - name: Upload Slither SARIF to GitHub Code Scanning
+        if: always() && steps.slither.outputs.has_sarif == 'true'
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: slither-results.sarif
