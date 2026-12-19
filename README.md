@@ -1,6 +1,6 @@
 **eph-relay**
 
-Relayer network and gas tank for ephemeral stealth withdrawals. eph-relay v2 is live on Ethereum mainnet since 13 Dec 2026, 21:19 CET. Activation tx: [0xd10f39f3f441579d2d9a9db3ce2367dfc873438d315fba4835576adc2b798f34](https://etherscan.io/tx/0xd10f39f3f441579d2d9a9db3ce2367dfc873438d315fba4835576adc2b798f34) (block 26623684). ETH credits are live. Independent review is being scoped, not done yet.
+Relayer network and gas tank for ephemeral stealth withdrawals. eph-relay v2.1 is live on Ethereum mainnet since 17 Dec 2026, 20:40 CET. Activation tx: [0x9393b43361df8c07240d68de55a43671a1c536b4f15eb6651be375d7f260c9a0](https://etherscan.io/tx/0x9393b43361df8c07240d68de55a43671a1c536b4f15eb6651be375d7f260c9a0) (block 26652215). ETH credits are live. Independent review is being scoped, not done yet.
 
 The mainnet launch code, CI and contributor rules live on the `mainnet-kit` branch. Older branches such as `feat/withdraw-to-privacy-pool` carry earlier code without CI; clone or check out `mainnet-kit` to get what is deployed.
 
@@ -9,7 +9,7 @@ The mainnet launch code, CI and contributor rules live on the `mainnet-kit` bran
 A stealth address that received tokens but no ETH has no gas to move them. With eph-relay it can withdraw those tokens with zero ETH on the address: the stealth key signs the withdrawal once, off chain, and a bonded relayer submits it and pays the gas. No funding transaction is needed, so nothing links the stealth address back to the user's main wallet. The forwarder never holds user funds.
 
 - Integration guide (one day): https://eph.money/docs/one-day-integration
-- Contracts: StealthForwarder `0x73eae173b01a24A0666c2d184Ac6f2B50D539631` executes signed withdrawals; RelayerRegistry `0x75925D79Dcbeda7549d8b22655a643ea0c079464` holds relayer bonds, receipts and slashing; GasTank `0x6aBd155D1a2A1c2f366DeeA71019c143c23Ca7A3` holds prepaid gas credits for sponsored withdrawals; RelayerParams `0xA6A91780E87931BE12a1bc714800C9223e71F560` holds governed parameters. The full verified list is in Deployments below and in deployments/mainnet.json.
+- Contracts: StealthForwarder `0xC222b675EfA9aF8F0d4928a68855B6D41bc04C40` executes signed withdrawals; RelayerRegistry `0x04e7aC5b1eE207E8576D8446D38EA1DC1d25EF4c` holds relayer bonds, receipts and slashing; GasTank `0xBc458A3714aa5c5Dbde58f05CB93bc03022a888C` holds prepaid gas credits for sponsored withdrawals; RelayerParams `0xEc1933F83b859d63774e03b8cC768cE272FbB49E` holds governed parameters. The full verified list is in Deployments below and in deployments/mainnet.json.
 - Client: `client/` has viem wallet helpers that build and sign withdrawals, and a minimal relayer.
 
 **Quick start**
@@ -59,23 +59,23 @@ Rules (safe harbor style):
 - Give us reasonable time to fix a valid report before you publish it.
 - Act in good faith and only as far as you need to show the problem.
 
-**Mainnet deployment (v2, 11 Dec 2026, blocks 26608649-26608663; replaces the 9 Dec 2026 v1 deployment)**
+**Mainnet deployment (v2.1, 15 Dec 2026; replaces the 11 Dec 2026 v2 and 9 Dec 2026 v1 deployments)**
 
-v2 deployed on Ethereum mainnet on 11 Dec 2026 from deployer 0x776AC9f9dc302ca31f5bfb174F0B4B811c1683eC. Addresses are in deployments/mainnet.json and in the table below.
+v2.1 deployed on Ethereum mainnet on 15 Dec 2026 from deployer 0x776AC9f9dc302ca31f5bfb174F0B4B811c1683eC and activated on 17 Dec 2026 (block 26652215). Addresses are in deployments/mainnet.json and in the table below.
 
 **Deployments**
 
-One row per contract: its verified code on Etherscan and its source on Sourcify. Checked on 12 Dec 2026 against the Etherscan v2 `getsourcecode` API and the Sourcify v2 API; every row is verified on both. Mainnet addresses are in deployments/mainnet.json, Sepolia addresses in deployments/sepolia.json.
+One row per contract: its code on Etherscan and its source on Sourcify. Checked on 19 Dec 2026 against the Etherscan v2 `getsourcecode` API and the Sourcify v2 API. Every Sepolia row and the mainnet RelayerParams, StealthDelegate, SampledTwapOracle, V4SpotSource and Safe rows are verified on Etherscan. The mainnet StealthForwarder, RelayerRegistry and GasTank rows are pending Etherscan verification. Sourcify shows RelayerParams, RelayerRegistry and GasTank as a match; StealthForwarder is not on Sourcify yet. Mainnet addresses are in deployments/mainnet.json, Sepolia addresses in deployments/sepolia.json.
 
 | Network | Contract | Address | Etherscan | Sourcify |
 | --- | --- | --- | --- | --- |
-| Ethereum | RelayerParams | `0xA6A91780E87931BE12a1bc714800C9223e71F560` | [verified](https://etherscan.io/address/0xA6A91780E87931BE12a1bc714800C9223e71F560#code) | [exact match](https://repo.sourcify.dev/1/0xA6A91780E87931BE12a1bc714800C9223e71F560) |
-| Ethereum | StealthForwarder | `0x73eae173b01a24A0666c2d184Ac6f2B50D539631` | [verified](https://etherscan.io/address/0x73eae173b01a24A0666c2d184Ac6f2B50D539631#code) | [exact match](https://repo.sourcify.dev/1/0x73eae173b01a24A0666c2d184Ac6f2B50D539631) |
-| Ethereum | RelayerRegistry | `0x75925D79Dcbeda7549d8b22655a643ea0c079464` | [verified](https://etherscan.io/address/0x75925D79Dcbeda7549d8b22655a643ea0c079464#code) | [exact match](https://repo.sourcify.dev/1/0x75925D79Dcbeda7549d8b22655a643ea0c079464) |
-| Ethereum | GasTank | `0x6aBd155D1a2A1c2f366DeeA71019c143c23Ca7A3` | [verified](https://etherscan.io/address/0x6aBd155D1a2A1c2f366DeeA71019c143c23Ca7A3#code) | [exact match](https://repo.sourcify.dev/1/0x6aBd155D1a2A1c2f366DeeA71019c143c23Ca7A3) |
-| Ethereum | StealthDelegate | `0x17DBffCC2b843e047A9e79fb576f87e9B3563A48` | [verified](https://etherscan.io/address/0x17DBffCC2b843e047A9e79fb576f87e9B3563A48#code) | [exact match](https://repo.sourcify.dev/1/0x17DBffCC2b843e047A9e79fb576f87e9B3563A48) |
-| Ethereum | SampledTwapOracle (oracle) | `0xA6cbE33430E5B81e47c358196e85fc8Fb0316Fe8` | [verified](https://etherscan.io/address/0xA6cbE33430E5B81e47c358196e85fc8Fb0316Fe8#code) | [exact match](https://repo.sourcify.dev/1/0xA6cbE33430E5B81e47c358196e85fc8Fb0316Fe8) |
-| Ethereum | V4SpotSource (oracle spot source) | `0xB339609000417454f00042DEc2cae7F13005A8f0` | [verified](https://etherscan.io/address/0xB339609000417454f00042DEc2cae7F13005A8f0#code) | [exact match](https://repo.sourcify.dev/1/0xB339609000417454f00042DEc2cae7F13005A8f0) |
+| Ethereum | RelayerParams | `0xEc1933F83b859d63774e03b8cC768cE272FbB49E` | [verified](https://etherscan.io/address/0xEc1933F83b859d63774e03b8cC768cE272FbB49E#code) | [match](https://repo.sourcify.dev/1/0xEc1933F83b859d63774e03b8cC768cE272FbB49E) |
+| Ethereum | StealthForwarder | `0xC222b675EfA9aF8F0d4928a68855B6D41bc04C40` | pending | pending |
+| Ethereum | RelayerRegistry | `0x04e7aC5b1eE207E8576D8446D38EA1DC1d25EF4c` | pending | [match](https://repo.sourcify.dev/1/0x04e7aC5b1eE207E8576D8446D38EA1DC1d25EF4c) |
+| Ethereum | GasTank | `0xBc458A3714aa5c5Dbde58f05CB93bc03022a888C` | pending | [match](https://repo.sourcify.dev/1/0xBc458A3714aa5c5Dbde58f05CB93bc03022a888C) |
+| Ethereum | StealthDelegate | `0x9b638914f748BB16Bd165e939c8818faafdde0Cb` | [verified](https://etherscan.io/address/0x9b638914f748BB16Bd165e939c8818faafdde0Cb#code) | [exact match](https://repo.sourcify.dev/1/0x9b638914f748BB16Bd165e939c8818faafdde0Cb) |
+| Ethereum | SampledTwapOracle (oracle) | `0x772a6ce6f65097accb65a1FD29bBA65146a562F4` | [verified](https://etherscan.io/address/0x772a6ce6f65097accb65a1FD29bBA65146a562F4#code) | [exact match](https://repo.sourcify.dev/1/0x772a6ce6f65097accb65a1FD29bBA65146a562F4) |
+| Ethereum | V4SpotSource (oracle spot source) | `0x75c346C077f2A530BC7d81c33431eC0D92CFE74b` | [verified](https://etherscan.io/address/0x75c346C077f2A530BC7d81c33431eC0D92CFE74b#code) | [exact match](https://repo.sourcify.dev/1/0x75c346C077f2A530BC7d81c33431eC0D92CFE74b) |
 | Ethereum | Safe 2 of 3 (governor and bounty pool) | `0x52411Ff527c9d9F8d7EC84Aa553D287328111C09` | [verified](https://etherscan.io/address/0x52411Ff527c9d9F8d7EC84Aa553D287328111C09#code) | [match](https://repo.sourcify.dev/1/0x52411Ff527c9d9F8d7EC84Aa553D287328111C09) |
 
 | Network | Contract | Address | Etherscan | Sourcify |
@@ -90,9 +90,9 @@ One row per contract: its verified code on Etherscan and its source on Sourcify.
 | Sepolia | TestEPH (testnet bond token) | `0x4F405B4468b3D041444cB933cf6Ea24c06330139` | [verified](https://sepolia.etherscan.io/address/0x4F405B4468b3D041444cB933cf6Ea24c06330139#code) | [exact match](https://repo.sourcify.dev/11155111/0x4F405B4468b3D041444cB933cf6Ea24c06330139) |
 | Sepolia | TestPlain (testnet token without permit) | `0x8359d1D578C2Db66665a5b740EDe9D4A7c493171` | [verified](https://sepolia.etherscan.io/address/0x8359d1D578C2Db66665a5b740EDe9D4A7c493171#code) | [exact match](https://repo.sourcify.dev/11155111/0x8359d1D578C2Db66665a5b740EDe9D4A7c493171) |
 
-The v1 mainnet contracts of 9 Dec 2026 are superseded and not listed. The Safe row is its SafeProxy, verified as such.
+The v1 (9 Dec 2026) and v2 (11 Dec 2026) mainnet contracts are superseded and not listed. The Safe row is its SafeProxy, verified as such.
 
-Launch state: ETH credits are live since 13 Dec 2026, 21:19 CET, when the timelocked GO_LIVE_ETH proposal executed on the v2 RelayerParams ([activation tx](https://etherscan.io/tx/0xd10f39f3f441579d2d9a9db3ce2367dfc873438d315fba4835576adc2b798f34), block 26623684). The two initial relayers 0x199734feE040CEB0853246d8f96713A5E93d1990 and 0x4E89F34c8560C5a52B887b373bD0ba5b17fDE128 were admitted at deploy (admitInitial) and each bonded 1,000,000 EPH on 11 Dec 2026 (RelayerRegistry.register, so the registry holds 2,000,000 EPH; read on chain at block 26,629,534 on 14 Dec 2026). EPH credits stay closed until at least 30 days after ETH credits went live and a separate timelocked vote opens them. Independent review is being scoped, not done yet. The Privacy Pools sinks (src/sinks/) are not deployed on mainnet.
+Launch state: v2.1 ETH credits are live since 17 Dec 2026, 20:40 CET, when the timelocked GO_LIVE_ETH proposal executed on the v2.1 RelayerParams ([activation tx](https://etherscan.io/tx/0x9393b43361df8c07240d68de55a43671a1c536b4f15eb6651be375d7f260c9a0), block 26652215). The two initial relayers 0x199734feE040CEB0853246d8f96713A5E93d1990 and 0x4E89F34c8560C5a52B887b373bD0ba5b17fDE128 were admitted at deploy (admitInitial) and each bonded 1,000,000 EPH on 11 Dec 2026 (RelayerRegistry.register, so the registry holds 2,000,000 EPH; read on chain at block 26,629,534 on 14 Dec 2026). EPH credits stay closed until at least 30 days after ETH credits went live and a separate timelocked vote opens them. Independent review is being scoped, not done yet. The Privacy Pools sinks (src/sinks/) are not deployed on mainnet.
 
 **Run**
 

@@ -24,7 +24,7 @@ import { ZERO, type Withdrawal } from "../src/types.js";
 import { signPermitPull, signWithdrawal, withdrawalDigest } from "../src/wallet.js";
 import { artifact } from "../src/abi.js";
 
-const FORWARDER: Address = "0x73eae173b01a24A0666c2d184Ac6f2B50D539631";
+const FORWARDER: Address = "0xC222b675EfA9aF8F0d4928a68855B6D41bc04C40";
 const EPH: Address = "0xc1A5D2A623C44408553Fe720570530e1710b9F46";
 const RELAYER_1: Address = "0x199734feE040CEB0853246d8f96713A5E93d1990";
 const ERC20 = parseAbi([
