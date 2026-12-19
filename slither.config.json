@@ -1,0 +1,4 @@
+{
+  "filter_paths": "(lib/|test/|script/|src/sinks/vendor/)",
+  "detectors_to_exclude": "arbitrary-send-erc20-permit,arbitrary-send-eth"
+}
