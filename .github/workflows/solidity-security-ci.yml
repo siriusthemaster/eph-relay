@@ -78,7 +78,7 @@ jobs:
           fi
           cd "$WORKDIR"
           if grep -rq "function check_" test/; then
-            halmos --match-test "check_" --solver-timeout-assertion 60000 --statistics
+            halmos --match-test "^check_" --solver-timeout-assertion 60000 --statistics
           else
             echo "No check_* symbolic tests found yet; add tests under test/halmos/."
           fi
@@ -160,7 +160,7 @@ jobs:
           fi
           cd "$WORKDIR"
           forge build
-          slither . --exclude-dependencies --sarif "$GITHUB_WORKSPACE/slither-results.sarif" --fail-high || SLITHER_RC=$?
+          slither . --config-file slither.config.json --exclude-dependencies --sarif "$GITHUB_WORKSPACE/slither-results.sarif" --fail-high || SLITHER_RC=$?
           if [ -f "$GITHUB_WORKSPACE/slither-results.sarif" ]; then
             echo "has_sarif=true" >> "$GITHUB_OUTPUT"
           else
