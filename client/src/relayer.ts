@@ -13,6 +13,7 @@ import {
 import { artifact } from "./abi.js";
 import { Mode, NO_SPONSOR, receiptTypes, type Pull, type Receipt, type Sponsor, type Withdrawal } from "./types.js";
 import { withdrawalDigest } from "./wallet.js";
+import { requireRpcCode } from "./rpcGuard.js";
 import { classifySignerCode, ecrecoverAllowed, RestrictedSignerError } from "./signerClass.js";
 
 const FWD = artifact("StealthForwarder.sol").abi;
@@ -85,7 +86,7 @@ export class Relayer {
     // EIP-8151: a stealth account with contract code or an ECDSA-disabled delegation (0xef0101) cannot be verified by
     // ecrecover on a chain that activated it. Before activation the simulation still succeeds, so only a failed
     // simulation is turned into the clear error. The gas figure always comes from the simulation, never a constant.
-    const cls = classifySignerCode(await this.pub.getCode({ address: w.stealth }));
+    const cls = classifySignerCode(requireRpcCode(await this.pub.getCode({ address: w.stealth }), "eth_getCode"));
     try {
       return { fee, gas: await this.estimate(req, fee) };
     } catch (e) {

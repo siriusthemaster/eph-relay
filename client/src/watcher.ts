@@ -1,6 +1,7 @@
 import { BaseError, ContractFunctionRevertedError, type Address, type Hex, type PublicClient } from "viem";
 import { artifact } from "./abi.js";
 import type { Relayer } from "./relayer.js";
+import { requireRpcArray, requireRpcBigInt, requireRpcBoolean } from "./rpcGuard.js";
 import type { Pull, Withdrawal } from "./types.js";
 
 const REG = artifact("RelayerRegistry.sol").abi;
@@ -283,10 +284,13 @@ export function viemOps(relayer: Relayer, params: Address, opts: { onExecutable?
   const ops: ChainOps = {
     // cacheTime 0: viem caches getBlockNumber for one polling interval (4 s). A stale head makes the scan skip the newest
     // blocks for that long, so a fresh Challenged event would be seen up to a full poll late, or missed by a one-shot scan.
-    blockNumber: () => pub.getBlockNumber({ cacheTime: 0 }),
+    blockNumber: async () => requireRpcBigInt(await pub.getBlockNumber({ cacheTime: 0 }), "eth_blockNumber"),
     async challengedLogs(fromBlock, toBlock) {
-      const logs = await pub.getLogs({ address: reg, event: challengedEvent, args: { relayer: me }, fromBlock, toBlock, strict: true } as never);
-      return (logs as any[]).map((l) => ({
+      const logs = requireRpcArray<any>(
+        await pub.getLogs({ address: reg, event: challengedEvent, args: { relayer: me }, fromBlock, toBlock, strict: true } as never),
+        "eth_getLogs",
+      );
+      return logs.map((l) => ({
         digest: l.args.withdrawal as Hex,
         relayer: l.args.relayer as Address,
         withdrawal: l.args.w as Withdrawal,
@@ -302,19 +306,24 @@ export function viemOps(relayer: Relayer, params: Address, opts: { onExecutable?
         pub.readContract({ address: reg, abi: REG, functionName: "challengeRebutted", args: [ev.digest, me] } as never) as Promise<boolean>,
         pub.readContract({ address: reg, abi: REG, functionName: "challengedAt", args: [ev.digest, me] } as never) as Promise<bigint>,
       ]);
-      return { executed: BigInt(executedAt) !== 0n, rebutted, challengedAt: BigInt(challengedAt) };
+      const exec = requireRpcBigInt(executedAt, "executedAt");
+      const reb = requireRpcBoolean(rebutted, "challengeRebutted");
+      const chAt = requireRpcBigInt(challengedAt, "challengedAt");
+      return { executed: exec !== 0n, rebutted: reb, challengedAt: chAt };
     },
     async now() {
-      return (await pub.getBlock()).timestamp;
+      const block = await pub.getBlock();
+      return requireRpcBigInt(block?.timestamp, "eth_getBlockByNumber.timestamp");
     },
     async giveUpAt(_ev, challengedAt) {
       const [max, grace] = await Promise.all(
         [P_CHALLENGE_WINDOW_MAX, P_LATE_GRACE].map((p) => pub.readContract({ address: params, abi: PARAMS, functionName: "get", args: [p] } as never) as Promise<bigint>),
       );
-      return challengedAt + BigInt(max) + BigInt(grace);
+      return challengedAt + requireRpcBigInt(max, "RelayerParams.CHALLENGE_WINDOW_MAX") + requireRpcBigInt(grace, "RelayerParams.LATE_GRACE");
     },
     async maxFeePerGas() {
-      return (await pub.estimateFeesPerGas()).maxFeePerGas!;
+      const fees = await pub.estimateFeesPerGas();
+      return requireRpcBigInt(fees?.maxFeePerGas, "estimateFeesPerGas.maxFeePerGas");
     },
     estimateProve: (ev) =>
       pub.estimateContractGas({ address: reg, abi: REG, functionName: "proveUnexecutable", args: args(ev), account: relayer.wallet.account } as never),
