@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { Hex } from "viem";
 import { ChallengeWatcher, revertName, type ChainOps, type ChallengeEvent } from "../src/watcher.js";
 import { EMPTY_PULL, Mode, ZERO } from "../src/types.js";
+import { DEADLINE, within } from "./support/deadline.js";
 
 const ME = "0x00000000000000000000000000000000000000aa" as const;
 const ev = (n: number, block = 10n): ChallengeEvent => ({
@@ -159,18 +160,21 @@ test("scan: a failed getLogs range is retried, not skipped", async () => {
   await w.drain();
 });
 
-test("start/stop loop survives scan errors", async () => {
+test("start/stop loop survives scan errors", DEADLINE, async () => {
   let n = 0;
   const f = fake({ blockNumber: async () => { if (n++ < 2) throw new Error("down"); return 100n; }, logs: [ev(9, 99n)] });
-  // setImmediate yields to the event loop without any wall-clock wait; the outcome is awaited as an event.
+  // setImmediate yields to the event loop without any wall-clock wait; the outcome is awaited as an event, bounded.
   const w = new ChallengeWatcher(f, { ...cfg(f), sleep: () => new Promise<void>((r) => setImmediate(r)) });
   w.start();
-  const [, o] = await w.waitForOutcome();
-  await w.stop();
-  assert.equal(o, "rebutted");
+  try {
+    const [, o] = await within(w.waitForOutcome(), 5_000, "the challenge outcome");
+    assert.equal(o, "rebutted");
+  } finally {
+    await w.stop();
+  }
 });
 
-test("event-driven: a new block wakes the scan loop, the poll timer never fires, stop() does not wait for it", async () => {
+test("event-driven: a new block wakes the scan loop, the poll timer never fires, stop() does not wait for it", DEADLINE, async () => {
   let head = 100n;
   const logs = [ev(20, 99n)];
   let emit!: (n: bigint) => void;
@@ -181,19 +185,22 @@ test("event-driven: a new block wakes the scan loop, the poll timer never fires,
   // The fallback poll timer never resolves: anything the watcher sees after the first scan came from a block event.
   const w = new ChallengeWatcher(f, { ...cfg(f), pollMs: 4_000, sleep: (ms: number) => { timers.push(ms); return new Promise<void>(() => {}); } });
   w.start();
-  assert.equal((await w.waitForOutcome(ChallengeWatcher.key(logs[0])))[1], "rebutted");
-  const late = ev(21, 101n);
-  logs.push(late);
-  head = 101n;
-  emit(101n);
-  assert.equal((await w.waitForOutcome(ChallengeWatcher.key(late)))[1], "rebutted");
-  assert.ok(timers.every((ms) => ms === 4_000), "only the fallback poll timer was armed");
-  await w.stop(); // would hang if stop() waited for the never-resolving poll timer
+  try {
+    assert.equal((await within(w.waitForOutcome(ChallengeWatcher.key(logs[0])), 5_000, "first outcome"))[1], "rebutted");
+    const late = ev(21, 101n);
+    logs.push(late);
+    head = 101n;
+    emit(101n);
+    assert.equal((await within(w.waitForOutcome(ChallengeWatcher.key(late)), 5_000, "outcome after the block event"))[1], "rebutted");
+    assert.ok(timers.every((ms) => ms === 4_000), "only the fallback poll timer was armed");
+  } finally {
+    await within(w.stop(), 5_000, "stop()"); // would hang if stop() waited for the never-resolving poll timer
+  }
   assert.equal(unsubscribed, 1);
   assert.equal(f.sent.length, 2);
 });
 
-test("event-driven: a still-executable challenge is re-checked on the next block, not after pollMs", async () => {
+test("event-driven: a still-executable challenge is re-checked on the next block, not after pollMs", DEADLINE, async () => {
   let executable = true;
   const f = fake({ estimateProve: async () => { if (executable) throw revert("StillExecutable"); return 90_000n; } });
   const w = new ChallengeWatcher(f, { ...cfg(f), executeWhenExecutable: false, sleep: () => new Promise<void>(() => {}) });
@@ -202,7 +209,7 @@ test("event-driven: a still-executable challenge is re-checked on the next block
   assert.equal(f.sent.length, 0, "nothing sent while executable");
   executable = false;
   w.notifyBlock();
-  assert.equal(await p, "rebutted");
+  assert.equal(await within(p, 5_000, "the rebuttal"), "rebutted");
   assert.equal(f.sent.length, 1);
 });
 
@@ -213,4 +220,100 @@ test("waitForOutcome resolves at once for an outcome that already exists", async
   await w.drain();
   assert.equal((await w.waitForOutcome())[1], "rebutted");
   assert.equal((await w.waitForOutcome(ChallengeWatcher.key(ev(23, 99n))))[1], "rebutted");
+});
+
+test("a throwing outcome listener is logged and isolated: the job, drain(), other listeners and waitForOutcome still complete", DEADLINE, async () => {
+  const f = fake({ logs: [ev(24, 99n)] });
+  const logs: string[] = [];
+  const w = new ChallengeWatcher(f, { ...cfg(f), log: (_l, msg) => void logs.push(msg) });
+  w.onOutcome(() => { throw new Error("observer bug"); });
+  const seen: string[] = [];
+  w.onOutcome((_k, o) => void seen.push(o));
+  const waited = w.waitForOutcome();
+  await w.scanOnce();
+  const outcomes = await within(w.drain(), 5_000, "drain()"); // would reject if the throw escaped into the job promise
+  assert.equal([...outcomes.values()][0], "rebutted");
+  assert.deepEqual(seen, ["rebutted"]);
+  assert.equal((await within(waited, 5_000, "waitForOutcome"))[1], "rebutted");
+  assert.ok(logs.includes("outcome listener threw"));
+});
+
+test("event-driven: a block that lands while getLogs is in flight is not lost (rescan with no poll timer)", DEADLINE, async () => {
+  let head = 100n;
+  const logs = [ev(25, 99n)];
+  let emit!: (n: bigint) => void;
+  let releaseLogs: (() => void) | undefined;
+  let scans = 0;
+  const f = fake({ blockNumber: async () => head, logs });
+  const base = f.challengedLogs;
+  f.challengedLogs = async (from, to) => {
+    scans++;
+    if (scans === 1) {
+      // Block 101 (carrying a new challenge) arrives while this first range is still being fetched.
+      await new Promise<void>((r) => (releaseLogs = r));
+    }
+    return base(from, to);
+  };
+  f.onBlock = (cb) => { emit = cb; return () => {}; };
+  const w = new ChallengeWatcher(f, { ...cfg(f), sleep: () => new Promise<void>(() => {}) }); // poll timer never fires
+  w.start();
+  try {
+    while (!releaseLogs) await new Promise<void>((r) => setImmediate(r));
+    const late = ev(26, 101n);
+    logs.push(late);
+    head = 101n;
+    emit(101n); // no waiter is registered yet: the scan loop is inside challengedLogs
+    releaseLogs();
+    assert.equal((await within(w.waitForOutcome(ChallengeWatcher.key(late)), 5_000, "outcome for the block seen mid-scan"))[1], "rebutted");
+  } finally {
+    await within(w.stop(), 5_000, "stop()");
+  }
+  assert.equal(f.sent.length, 2);
+});
+
+test("event-driven: a block that lands while estimateProve is in flight wakes the re-check (no poll timer)", DEADLINE, async () => {
+  let executable = true;
+  let inEstimate: (() => void) | undefined;
+  let releaseEstimate!: () => void;
+  const gate = new Promise<void>((r) => (releaseEstimate = r));
+  let calls = 0;
+  const f = fake({
+    estimateProve: async () => {
+      const state = executable; // the node reads state at call time
+      if (calls++ === 0) {
+        inEstimate?.();
+        await gate; // the block arrives while this call is pending
+      }
+      if (state) throw revert("StillExecutable");
+      return 90_000n;
+    },
+  });
+  const w = new ChallengeWatcher(f, { ...cfg(f), executeWhenExecutable: false, sleep: () => new Promise<void>(() => {}) });
+  const entered = new Promise<void>((r) => (inEstimate = r));
+  const p = w.handle(ev(27));
+  await within(entered, 5_000, "estimateProve to start");
+  w.notifyBlock(); // no waiter yet
+  executable = false; // the block made it provable
+  releaseEstimate(); // first estimate still answers StillExecutable (state read before the block)
+  assert.equal(await within(p, 5_000, "the rebuttal"), "rebutted");
+  assert.equal(calls, 2);
+  assert.equal(f.sent.length, 1);
+});
+
+test("default sleep: superseded fallback timers are cleared on a block and on stop() (real timer handles)", DEADLINE, async () => {
+  const timeouts = () => process.getActiveResourcesInfo().filter((x) => x === "Timeout").length;
+  const base = timeouts();
+  let emit!: (n: bigint) => void;
+  const f = fake({ logs: [] });
+  f.onBlock = (cb) => { emit = cb; return () => {}; };
+  // Default sleep (real setTimeout), long poll: without cancellation every block would leave one 60 s timer armed.
+  const w = new ChallengeWatcher(f, { log: () => {}, random: () => 0.5, pollMs: 60_000 });
+  w.start();
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise<void>((r) => setImmediate(r)); };
+  await settle();
+  assert.equal(timeouts(), base + 1, "one fallback timer while idle");
+  for (let i = 0; i < 5; i++) { emit(BigInt(101 + i)); await settle(); }
+  assert.equal(timeouts(), base + 1, "each block cancels the previous fallback timer");
+  await w.stop();
+  assert.equal(timeouts(), base, "stop() leaves no timer armed");
 });

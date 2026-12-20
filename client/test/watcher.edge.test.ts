@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import type { Hex } from "viem";
 import { ChallengeWatcher, type ChainOps, type ChallengeEvent, type ChallengeStatus } from "../src/watcher.js";
 import { EMPTY_PULL, Mode, ZERO } from "../src/types.js";
+import { DEADLINE, within } from "./support/deadline.js";
 
 const ME = "0x00000000000000000000000000000000000000aa" as const;
 const hex32 = (n: number) => `0x${n.toString(16).padStart(64, "0")}` as Hex;
@@ -171,7 +172,7 @@ test("getLogs fails on a middle chunk: the failed range is retried, earlier chun
   sentOnce(c, logs.map((e) => e.digest));
 });
 
-test("blockNumber fails, then recovers in the start/stop loop: the challenge is still answered once", async () => {
+test("blockNumber fails, then recovers in the start/stop loop: the challenge is still answered once", DEADLINE, async () => {
   const x = ev(33, 99n);
   const c = chain([x]);
   let n = 0;
@@ -182,8 +183,11 @@ test("blockNumber fails, then recovers in the start/stop loop: the challenge is 
   };
   const w = new ChallengeWatcher(c, { ...cfg(c, { lookbackBlocks: 10n }), sleep: () => new Promise<void>((r) => setImmediate(r)) });
   w.start();
-  assert.equal((await w.waitForOutcome(ChallengeWatcher.key(x)))[1], "rebutted");
-  await w.stop();
+  try {
+    assert.equal((await within(w.waitForOutcome(ChallengeWatcher.key(x)), 5_000, "the challenge outcome"))[1], "rebutted");
+  } finally {
+    await w.stop();
+  }
   sentOnce(c, [x.digest]);
 });
 

@@ -78,7 +78,11 @@ export type WatcherConfig = {
   /** When the withdrawal is still executable, relay it ourselves (needs ops.execute). Default true. */
   executeWhenExecutable: boolean;
   log: WatcherLog;
-  sleep: (ms: number) => Promise<void>;
+  /**
+   * Wait `ms`. The watcher passes an AbortSignal it fires when a block event or stop() ends the wait early; an
+   * implementation should then clear its timer and resolve, so no superseded timer stays armed.
+   */
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   random: () => number;
 };
 
@@ -95,7 +99,17 @@ export const DEFAULT_WATCHER_CONFIG: WatcherConfig = {
   backoffMaxMs: 60_000,
   executeWhenExecutable: true,
   log: (level, msg, data) => console[level === "info" ? "log" : level](`[challenge-watcher] ${msg}`, data ?? ""),
-  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  sleep: (ms, signal) =>
+    new Promise<void>((resolve) => {
+      if (signal?.aborted) return resolve();
+      const done = () => {
+        clearTimeout(t);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      const t = setTimeout(done, ms);
+      signal?.addEventListener("abort", done, { once: true });
+    }),
   random: Math.random,
 };
 
@@ -127,8 +141,13 @@ export class ChallengeWatcher {
   private stopped = false;
   private loop?: Promise<void>;
   private unsubscribe?: () => void;
-  /** Resolvers waiting for the next block (or stop). */
-  private readonly blockWaiters = new Set<() => void>();
+  /**
+   * Count of block events seen. A waiter records it before its async work and resolves at once if it moved, so a block
+   * that arrives while a scan or a status/estimate call is in flight is never lost.
+   */
+  private blockSeq = 0;
+  /** Pending waits: `block` ones end on the next block event; every one ends on stop(). */
+  private readonly waiters = new Set<{ block: boolean; fin: () => void }>();
   private readonly outcomeListeners = new Set<(key: string, outcome: Outcome) => void>();
 
   constructor(readonly ops: ChainOps, cfg: Partial<WatcherConfig> = {}) {
@@ -159,7 +178,7 @@ export class ChallengeWatcher {
         this.cfg.log("warn", "challenge received", { digest: ev.digest, tx: ev.txHash, block: ev.blockNumber.toString() });
         const p = this.handle(ev).then((o) => {
           this.outcomes.set(k, o);
-          for (const l of [...this.outcomeListeners]) l(k, o);
+          this.emitOutcome(k, o);
           this.cfg.log(o === "rebutted" || o === "executed" ? "info" : "error", `challenge closed: ${o}`, { digest: ev.digest });
           return o;
         });
@@ -175,6 +194,17 @@ export class ChallengeWatcher {
   async drain(): Promise<Map<string, Outcome>> {
     await Promise.all(this.jobs.values());
     return this.outcomes;
+  }
+
+  /** Call every outcome listener. A throwing listener is logged and skipped: it never fails the job or starves the rest. */
+  private emitOutcome(k: string, o: Outcome): void {
+    for (const l of [...this.outcomeListeners]) {
+      try {
+        l(k, o);
+      } catch (e) {
+        this.cfg.log("error", "outcome listener threw", { key: k, error: short(e) });
+      }
+    }
   }
 
   /** Subscribe to closed challenges. Returns an unsubscribe function. */
@@ -206,24 +236,30 @@ export class ChallengeWatcher {
 
   /** Signal a new block: wakes the scan loop and every handler waiting to re-check state. */
   notifyBlock(): void {
-    const ws = [...this.blockWaiters];
-    this.blockWaiters.clear();
-    for (const w of ws) w();
+    this.blockSeq++;
+    for (const w of [...this.waiters]) if (w.block) w.fin();
   }
 
-  /** Wait for the next block event, stop(), or the fallback `ms`, whichever comes first. */
-  private nextBlockOr(ms: number): Promise<void> {
+  /**
+   * Wait `ms`, ending early on stop() and, when `since` is given, on any block event after the blockSeq value `since`
+   * (at once if one already arrived). The underlying sleep is aborted when the wait ends early, so its timer is
+   * cleared rather than left armed.
+   */
+  private pause(ms: number, since?: number): Promise<void> {
     if (this.stopped) return Promise.resolve();
+    if (since !== undefined && this.blockSeq !== since) return Promise.resolve();
     return new Promise((resolve) => {
-      let done = false;
-      const fin = () => {
-        if (done) return;
-        done = true;
-        this.blockWaiters.delete(fin);
-        resolve();
+      const ac = new AbortController();
+      const w = {
+        block: since !== undefined,
+        fin: () => {
+          if (!this.waiters.delete(w)) return;
+          ac.abort();
+          resolve();
+        },
       };
-      this.blockWaiters.add(fin);
-      this.cfg.sleep(ms).then(fin, fin);
+      this.waiters.add(w);
+      this.cfg.sleep(ms, ac.signal).then(w.fin, w.fin);
     });
   }
 
@@ -234,14 +270,15 @@ export class ChallengeWatcher {
     this.loop = (async () => {
       let fails = 0;
       while (!this.stopped) {
+        const seq = this.blockSeq; // read before the scan: a block during the scan triggers an immediate rescan
         try {
           await this.scanOnce();
           fails = 0;
-          await this.nextBlockOr(this.cfg.pollMs);
+          await this.pause(this.cfg.pollMs, seq);
         } catch (e) {
           fails++;
           this.cfg.log("warn", "scan failed, backing off", { attempt: fails, error: short(e) });
-          await this.cfg.sleep(this.backoff(fails));
+          await this.pause(this.backoff(fails));
         }
       }
     })();
@@ -251,7 +288,7 @@ export class ChallengeWatcher {
     this.stopped = true;
     this.unsubscribe?.();
     this.unsubscribe = undefined;
-    this.notifyBlock(); // wake the loop and any handler waiting for a block, so stop() does not wait out pollMs
+    for (const w of [...this.waiters]) w.fin(); // wake the loop and every waiting handler, and cancel their timers
     await this.loop;
     this.loop = undefined;
     await Promise.allSettled(this.jobs.values());
@@ -264,6 +301,7 @@ export class ChallengeWatcher {
     let giveUpAt: bigint | undefined;
     for (;;) {
       if (this.stopped) return "stopped";
+      const seq = this.blockSeq; // read before the RPC calls: a block that lands during them is not missed
       try {
         const st = await this.ops.status(ev);
         if (st.executed) return "executed";
@@ -288,12 +326,12 @@ export class ChallengeWatcher {
               if ((await this.ops.waitReceipt(h)) === "success") return "executed";
               this.cfg.log("warn", "relay of challenged withdrawal reverted, re-checking", { tx: h });
             }
-            await this.nextBlockOr(this.cfg.pollMs); // re-check on the next block: it becomes provable once it stops being executable
+            await this.pause(this.cfg.pollMs, seq); // re-check on the next block: it becomes provable once it stops being executable
             continue;
           }
           if (name === "ProbeGas") {
             bump *= 2n;
-            await this.nextBlockOr(this.cfg.pollMs);
+            await this.pause(this.cfg.pollMs, seq);
             continue;
           }
           throw e; // transient
@@ -304,7 +342,7 @@ export class ChallengeWatcher {
         if (est > this.cfg.maxGas) {
           this.cfg.log("error", "estimate above maxGas cap, not sending", { est: est.toString(), cap: this.cfg.maxGas.toString() });
           attempt++;
-          await this.cfg.sleep(this.backoff(attempt));
+          await this.pause(this.backoff(attempt));
           continue;
         }
         const fee = await this.ops.maxFeePerGas();
@@ -313,7 +351,7 @@ export class ChallengeWatcher {
         if (fee > cap) {
           this.cfg.log("warn", "gas price above cap, waiting", { fee: fee.toString(), cap: cap.toString(), urgent });
           attempt++;
-          await this.cfg.sleep(this.backoff(attempt));
+          await this.pause(this.backoff(attempt));
           continue;
         }
         const hash = await this.ops.sendProve(ev, gas, fee);
@@ -323,11 +361,11 @@ export class ChallengeWatcher {
         this.cfg.log("warn", "proveUnexecutable reverted on-chain, retrying with more gas", { tx: hash });
         bump *= 2n;
         attempt++;
-        await this.cfg.sleep(this.backoff(attempt));
+        await this.pause(this.backoff(attempt));
       } catch (e) {
         attempt++;
         this.cfg.log("warn", "transient error, backing off", { attempt, error: short(e) });
-        await this.cfg.sleep(this.backoff(attempt));
+        await this.pause(this.backoff(attempt));
       }
     }
   }
