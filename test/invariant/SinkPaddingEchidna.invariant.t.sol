@@ -23,6 +23,10 @@ contract SinkPaddingEchidnaInvariant is Test {
         assertTrue(h.echidna_padding_distinct());
     }
 
+    function invariant_paddedSettleInert() public view {
+        assertTrue(h.echidna_padded_settle_inert(), "a padded settle changed a signed clone, note or depositor");
+    }
+
     function invariant_rogueNeverPaid() public view {
         assertTrue(h.echidna_rogue_never_paid());
     }

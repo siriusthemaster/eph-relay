@@ -189,7 +189,8 @@ contract SinkSubstitutionGasCapTest is Base {
     }
 
     /// @dev Kills: removing the once-per-transaction guard. A sink that re-enters withdraw from settle with a second
-    ///      valid signed withdrawal reverts the whole transaction, so neither withdrawal runs.
+    ///      valid signed withdrawal reverts the whole transaction, so neither withdrawal runs. The nested withdrawal is
+    ///      first shown to succeed on its own (delegation attached), so the revert can only come from the guard.
     function test_substitution_reentrantSinkRevertsAll() public {
         StealthForwarder.Withdrawal memory w = _wToSink(1_000e18, 0);
         StealthForwarder.Withdrawal memory w2 = _w(address(eph), 500e18, 0);
@@ -198,6 +199,18 @@ contract SinkSubstitutionGasCapTest is Base {
         bytes memory sig2 = _signW(w2);
         StealthForwarder.Pull memory p = _permitPull(w.amount);
         StealthForwarder.Pull memory p2 = _delegatePull();
+        vm.signAndAttachDelegation(address(delegate), stealthPk);
+
+        // Control: the nested withdrawal is executable by itself.
+        uint256 snap = vm.snapshotState();
+        uint256 recBefore = eph.balanceOf(w2.recipient);
+        vm.prank(relayer);
+        fwd.withdraw(w2, sig2, p2, 0, _noSponsor());
+        assertEq(eph.balanceOf(w2.recipient) - recBefore, 500e18, "nested withdrawal runs on its own");
+        assertGt(fwd.executedAt(fwd.hashWithdrawal(w2)), 0);
+        vm.revertToState(snap);
+        assertEq(fwd.executedAt(fwd.hashWithdrawal(w2)), 0);
+
         RogueSink rogue = new RogueSink();
         rogue.set(w.recipient, address(eph));
         rogue.arm(fwd, abi.encodeCall(StealthForwarder.withdraw, (w2, sig2, p2, 0, _noSponsor())));
@@ -313,8 +326,12 @@ contract SinkSubstitutionGasCapTest is Base {
     ///      (meteredGas + overhead) * cap, where meteredGas is bounded above by the gas the caller saw the call use plus
     ///      calldata at 16 gas per byte. The charge never exceeds the signed maxChargeWei, and the integrator is debited
     ///      exactly what the relayer is credited.
-    ///      Kills: metering the full tx gas twice or adding a constant (upper bound), charging at a price other than
-    ///      tx.gasprice (whole multiple of cap), dropping the maxChargeWei clamp, and debit/credit mismatches.
+    ///      Kills: overmetering by more than the gas the call spends outside the metered window (for example metering
+    ///      the call twice or adding a large constant), charging at a price other than tx.gasprice (whole multiple of
+    ///      cap), dropping the maxChargeWei clamp, and debit/credit mismatches.
+    ///      Does not kill: a small constant added to the metered gas that stays inside the slack between the metered
+    ///      window and the caller-observed call (the tank call, the sink settle tail and call overhead). This test
+    ///      bounds metering from above only; it is not an exact gas assertion.
     function test_gasCap_endToEndWithdrawToSink() public {
         _fundTank();
         vm.signAndAttachDelegation(address(delegate), stealthPk);

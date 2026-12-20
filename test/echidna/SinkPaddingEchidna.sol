@@ -22,6 +22,7 @@ import {RogueSink} from "../mocks/RogueSink.sol";
 ///   echidna_conservation       every unit sent to a signed clone is still at that clone or in the pool note of
 ///                              the signed precommitment, nowhere else
 ///   echidna_padding_distinct   no padded params ever mapped to a signed clone address
+///   echidna_padded_settle_inert  a padded settle never changed any signed clone balance, signed note or depositor
 ///   echidna_rogue_never_paid   the rogue sink never received or moved a token
 ///   echidna_pool_only_signed   the pool only ever recorded deposits under the four signed precommitments, made by
 ///                              their signed clones
@@ -44,6 +45,7 @@ contract SinkPaddingEchidna {
     bool public foreignDeposit;
     bool public unexpectedRevert;
     bool public badSettleEffect;
+    bool public paddedTouchedSigned;
     uint256 public signedSettlesOk;
     uint256 public expectedReuseReverts;
 
@@ -120,10 +122,26 @@ contract SinkPaddingEchidna {
         for (uint256 i = 1; i <= N; ++i) {
             if (sink.sinkAddress(padded) == sink.sinkAddress(_params(i))) paddingCollision = true;
         }
+        // Snapshot every signed clone balance, note and depositor. A padded settle must leave all of them unchanged,
+        // even one that would move a signed clone into its own legitimate note (conservation alone cannot see that).
+        uint256[N + 1] memory bal;
+        uint256[N + 1] memory note;
+        address[N + 1] memory dep;
+        for (uint256 i = 1; i <= N; ++i) {
+            bal[i] = token.balanceOf(sink.sinkAddress(_params(i)));
+            note[i] = ep.notes(i, address(token));
+            dep[i] = ep.depositor(i);
+        }
         // Padded clones are never funded, so settling one deploys an empty clone and flushes nothing. It must not
         // revert; a revert here would hide a broken settle path behind the conservation property.
         try sink.settle(padded, _tokens()) {} catch {
             unexpectedRevert = true;
+        }
+        for (uint256 i = 1; i <= N; ++i) {
+            if (
+                token.balanceOf(sink.sinkAddress(_params(i))) != bal[i] || ep.notes(i, address(token)) != note[i]
+                    || ep.depositor(i) != dep[i]
+            ) paddedTouchedSigned = true;
         }
     }
 
@@ -148,6 +166,10 @@ contract SinkPaddingEchidna {
 
     function echidna_padding_distinct() public view returns (bool) {
         return !paddingCollision;
+    }
+
+    function echidna_padded_settle_inert() public view returns (bool) {
+        return !paddedTouchedSigned;
     }
 
     function echidna_rogue_never_paid() public view returns (bool) {
