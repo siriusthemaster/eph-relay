@@ -76,6 +76,9 @@ export type WatcherConfig = {
   random: () => number;
 };
 
+/** Inclusive eth_getLogs block-range ceiling (safely under Alchemy PAYG's 10,000-block cap). */
+export const MAX_GETLOGS_BLOCKS = 9_999n;
+
 export const DEFAULT_WATCHER_CONFIG: WatcherConfig = {
   pollMs: 4_000,
   lookbackBlocks: 600n,
@@ -122,7 +125,9 @@ export class ChallengeWatcher {
   private loop?: Promise<void>;
 
   constructor(readonly ops: ChainOps, cfg: Partial<WatcherConfig> = {}) {
-    this.cfg = { ...DEFAULT_WATCHER_CONFIG, ...cfg };
+    const rawChunk = cfg.chunkBlocks ?? DEFAULT_WATCHER_CONFIG.chunkBlocks;
+    const chunkBlocks = rawChunk < 1n ? 1n : rawChunk > MAX_GETLOGS_BLOCKS ? MAX_GETLOGS_BLOCKS : rawChunk;
+    this.cfg = { ...DEFAULT_WATCHER_CONFIG, ...cfg, chunkBlocks };
   }
 
   static key(ev: Pick<ChallengeEvent, "digest" | "relayer" | "txHash">) {
@@ -285,8 +290,14 @@ export function viemOps(relayer: Relayer, params: Address, opts: { onExecutable?
     // blocks for that long, so a fresh Challenged event would be seen up to a full poll late, or missed by a one-shot scan.
     blockNumber: () => pub.getBlockNumber({ cacheTime: 0 }),
     async challengedLogs(fromBlock, toBlock) {
-      const logs = await pub.getLogs({ address: reg, event: challengedEvent, args: { relayer: me }, fromBlock, toBlock, strict: true } as never);
-      return (logs as any[]).map((l) => ({
+      const all: any[] = [];
+      for (let a = fromBlock; a <= toBlock; ) {
+        const b = a + MAX_GETLOGS_BLOCKS - 1n < toBlock ? a + MAX_GETLOGS_BLOCKS - 1n : toBlock;
+        const page = await pub.getLogs({ address: reg, event: challengedEvent, args: { relayer: me }, fromBlock: a, toBlock: b, strict: true } as never);
+        all.push(...(page as any[]));
+        a = b + 1n;
+      }
+      return all.map((l) => ({
         digest: l.args.withdrawal as Hex,
         relayer: l.args.relayer as Address,
         withdrawal: l.args.w as Withdrawal,

@@ -168,3 +168,32 @@ test("start/stop loop survives scan errors", async () => {
   await w.stop();
   assert.equal([...w.outcomes.values()][0], "rebutted");
 });
+
+test("ChallengeWatcher clamps oversized chunkBlocks to <= 9,999 blocks inclusive over >20,000 blocks with zero gaps/overlaps", async () => {
+  const ranges: Array<[bigint, bigint]> = [];
+  const head = 50_000n;
+  const lookback = 25_000n; // [25_000..50_000] = 25,001 blocks inclusive -> 3 chunks
+  const ops: ChainOps = {
+    blockNumber: async () => head,
+    challengedLogs: async (from, to) => {
+      ranges.push([from, to]);
+      return [];
+    },
+    status: async () => ({ executedAt: 0n, rebutted: false, challengedAt: 0n }),
+    now: async () => 0n,
+    estimateRebut: async () => 100_000n,
+    fee: async () => ({ maxFeePerGas: 1n, maxPriorityFeePerGas: 1n }),
+    proveUnexecutable: async () => "0x" + "00".repeat(32) as Hex,
+  };
+  const w = new ChallengeWatcher(ops, { lookbackBlocks: lookback, chunkBlocks: 50_000n, log: () => {} });
+  assert.equal(w.cfg.chunkBlocks, 9_999n);
+  await w.scanOnce();
+  assert.equal(ranges.length, 3);
+  let expectedFrom = head - lookback;
+  for (const [lo, hi] of ranges) {
+    assert.equal(lo, expectedFrom, "no gap or overlap");
+    assert.ok(hi - lo + 1n <= 9_999n, `inclusive span ${hi - lo + 1n} exceeds 9999`);
+    expectedFrom = hi + 1n;
+  }
+  assert.equal(expectedFrom - 1n, head, "exact final toBlock");
+});
