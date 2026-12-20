@@ -67,6 +67,10 @@ jobs:
         run: pip install --upgrade halmos
 
       - name: Run Halmos check_* symbolic tests
+        env:
+          # Forge 1.x dynamic test linking rewrites `new <src contract>` in tests into a deployCode cheatcode,
+          # which Halmos does not support. Symbolic suites that deploy production contracts need it off.
+          FOUNDRY_DYNAMIC_TEST_LINKING: "false"
         run: |
           if [ -f foundry.toml ]; then
             WORKDIR="."
