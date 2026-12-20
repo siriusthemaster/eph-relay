@@ -8,7 +8,7 @@ import {StealthDelegate} from "../../src/StealthDelegate.sol";
 import {GasTank} from "../../src/GasTank.sol";
 import {RelayerParams} from "../../src/RelayerParams.sol";
 import {IStealthSink} from "../../src/sinks/IStealthSink.sol";
-import {PrivacyPoolsSink} from "../../src/sinks/PrivacyPoolsSink.sol";
+import {PrivacyPoolsSink, PPForwarder} from "../../src/sinks/PrivacyPoolsSink.sol";
 import {MockEPH} from "../mocks/Mocks.sol";
 import {MockPPEntrypoint} from "../mocks/MockPPEntrypoint.sol";
 import {RogueSink} from "../mocks/RogueSink.sol";
@@ -88,6 +88,9 @@ contract GasCapDelegateSinkHandler is Test {
     uint256 public affordableBelowMax; // settled with credits below maxCharge but above the actual charge
     uint256 public boundaryChecks; // NoCredits sweeps whose exact charge boundary was replayed
     uint256 public lastReplayCharge;
+    uint256 public lastReplaySpent;
+    uint256 public lastReplaySettleGas;
+    uint256 public lastReplayDataLen;
     uint256 public strayPullsFunded; // stray pulls against a stealth that still held tokens
 
     // last sweep, for the concrete regression tests
@@ -305,9 +308,10 @@ contract GasCapDelegateSinkHandler is Test {
                 // up (the forwarder meters before it touches the tank, so the credits cannot change the metered gas)
                 // and read the charge. NoCredits is right only if credits0 is below it. Then check the boundary
                 // itself on two more replays: credits equal to the charge settle and leave zero, one wei less is
-                // NoCredits.
+                // NoCredits. The funded replay is also held to the independent metering window, so an inflated
+                // metering that turns an affordable sweep into NoCredits fails even though its replay is consistent.
                 noCreditRejects++;
-                _checkNoCredits(data, s.who, credits0, s.maxCharge);
+                _checkNoCredits(data, sp, digest, s, credits0);
             } else if (sel == GasTank.GasPriceAboveCap.selector) {
                 capViolations++;
                 lastUnexpected = abi.encode(ok, ret, s.gp, s.cap, s.mode);
@@ -382,15 +386,50 @@ contract GasCapDelegateSinkHandler is Test {
         vm.revertToState(snap);
     }
 
-    function _checkNoCredits(bytes memory data, uint256 who, uint256 credits0, uint256 maxCharge) internal {
+    /// @dev Funded replay of a NoCredits sweep, metered like a live sweep: on one rolled-back snapshot it sets the
+    ///      credits, measures the settle cost with a dry run, then times the forwarder call at the relayer.
+    function _replayMetered(bytes memory data, Sponsor memory sp, bytes32 digest, uint256 who, uint256 credits)
+        internal
+        returns (bool ok, bytes4 sel, uint256 charge, uint256 spent, uint256 settleGas)
+    {
+        uint256 snap = vm.snapshotState();
+        vm.store(address(tank), keccak256(abi.encode(integrators[who], uint256(1))), bytes32(credits));
+        settleGas = _drySettleGas(sp, digest);
+        uint256 owed0 = tank.owedEth(relayer);
+        vm.prank(relayer);
+        uint256 g0 = gasleft();
+        bytes memory ret;
+        (ok, ret) = address(fwd).call(data);
+        spent = g0 - gasleft();
+        sel = _sel(ret);
+        charge = tank.owedEth(relayer) - owed0;
+        vm.revertToState(snap);
+    }
+
+    function _checkNoCredits(bytes memory data, Sponsor memory sp, bytes32 digest, Sweep memory s, uint256 credits0)
+        internal
+    {
+        uint256 who = s.who;
+        uint256 maxCharge = s.maxCharge;
         // Credits that cover maxCharge cover any charge, so this replay must settle.
-        (bool ok, bytes4 sel, uint256 charge,) = _replayWithCredits(data, who, credits0 + maxCharge);
+        (bool ok, bytes4 sel, uint256 charge, uint256 spent, uint256 settleGas) =
+            _replayMetered(data, sp, digest, who, credits0 + maxCharge);
         if (!ok || charge == 0 || charge > maxCharge) {
             unexpectedReverts++;
             lastUnexpected = abi.encode("replay", ok, sel, charge, maxCharge);
             return;
         }
         lastReplayCharge = charge;
+        // The replayed charge is not trusted as is: like a settled sweep it must be the formula on the independently
+        // observed metering window, so an inflated (or short) metering fails here and not only on settled sweeps.
+        (uint256 lo, uint256 hi) = chargeWindow(spent, settleGas, data.length, s.gp, maxCharge);
+        lastReplaySpent = spent;
+        lastReplaySettleGas = settleGas;
+        lastReplayDataLen = data.length;
+        if (settleGas == 0 || charge < lo || charge > hi || (charge != maxCharge && charge % s.gp != 0)) {
+            chargeViolations++;
+            lastUnexpected = abi.encode("replay window", charge, lo, hi, spent, settleGas, data.length, s.gp);
+        }
         if (credits0 >= charge) {
             creditViolations++;
             lastUnexpected = abi.encode(credits0, charge, maxCharge);
@@ -539,8 +578,10 @@ contract GasCapDelegateSinkHandler is Test {
 ///      refused with SinkMismatch and move nothing; a rogue sink that names the signed clone cannot take the funds,
 ///      which reach the entrypoint under the signed precommitment and from the signed clone only
 ///   3. zero stuck ETH: the tank holds exactly integrator credits plus relayer claims, the forwarder, the delegate,
-///      the sinks, every clone and every stealth hold no ETH, nothing accepts a plain ETH send, and after the run
-///      every integrator refund and the relayer claim leave the tank at exactly zero
+///      the sinks, every clone and every stealth hold no ETH, the forwarder, the delegate and every delegated stealth
+///      reject a plain ETH send (pokeEth probes only those three), and after the run every integrator refund and the
+///      relayer claim leave the tank at exactly zero. A deployed PrivacyPoolsSink clone does accept ETH by design
+///      (PPForwarder.receive); test_cloneEthRecoverable checks that its recovery address can take such ETH back
 /// @author Sirius (@siriusthemaster)
 /// forge-config: default.invariant.runs = 256
 /// forge-config: default.invariant.depth = 64
@@ -774,5 +815,39 @@ contract GasCapDelegateSinkInvariant is Base {
         assertEq(h.creditViolations(), 0);
         assertEq(h.unexpectedReverts(), 0);
         assertEq(h.stateOnRevertViolations(), 0);
+        // The last funded replay sat inside the independent metering window, and a charge inflated by the calldata
+        // term or by 20k gas (enough to turn an affordable sweep into NoCredits) would not.
+        uint256 gp = 3 gwei;
+        (uint256 lo, uint256 hi) =
+            h.chargeWindow(h.lastReplaySpent(), h.lastReplaySettleGas(), h.lastReplayDataLen(), gp, 0.01 ether);
+        assertGt(h.lastReplaySettleGas(), 0);
+        assertGe(h.lastReplayCharge(), lo);
+        assertLe(h.lastReplayCharge(), hi);
+        assertGt(h.lastReplayCharge() + h.lastReplayDataLen() * 16 * gp, hi, "calldata term counted twice");
+        assertGt(h.lastReplayCharge() + 20_000 * gp, hi, "metering inflated by 20k gas");
+        assertEq(h.chargeViolations(), 0);
+    }
+
+    /// @dev A deployed PrivacyPoolsSink clone accepts ETH (PPForwarder.receive), so the zero stuck ETH claim does not
+    ///      cover it by rejection. This checks the other half: only the clone's recovery address can pull that ETH,
+    ///      and it gets all of it.
+    function test_cloneEthRecoverable() public {
+        address recovery = address(0x7EC0);
+        bytes memory p = abi.encode(uint256(keccak256("c181.clone.eth")), recovery);
+        address clone = sink.deploy(p);
+        assertEq(clone, sink.sinkAddress(p));
+        vm.deal(address(this), 1 ether);
+        (bool ok,) = clone.call{value: 1 ether}("");
+        assertTrue(ok, "clone accepts ETH by design");
+        assertEq(clone.balance, 1 ether);
+
+        vm.prank(relayer);
+        vm.expectRevert(PPForwarder.OnlyRecovery.selector);
+        PPForwarder(payable(clone)).refund(address(0));
+
+        vm.prank(recovery);
+        PPForwarder(payable(clone)).refund(address(0));
+        assertEq(clone.balance, 0, "ETH stuck in the clone");
+        assertEq(recovery.balance, 1 ether);
     }
 }
