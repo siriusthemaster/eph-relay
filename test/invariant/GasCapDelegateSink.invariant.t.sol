@@ -22,6 +22,13 @@ import {RogueSink} from "../mocks/RogueSink.sol";
 /// @author Sirius (@siriusthemaster)
 contract GasCapDelegateSinkHandler is Test {
     uint256 internal constant TIP_CAP = 2 gwei;
+    /// @dev Window for the gas the forwarder spends outside its metered span (dispatch before gasStart, the call
+    ///      into GasTank.settle beyond the dry-run cost, and the return), as r = spent - settleGas - metered
+    ///      execution. Measured on this suite: about -1.2k in the concrete smoke test and about +7k in isolated
+    ///      invariant calls. The window is kept well under the calldata term (about 21.5k gas per sweep here), so
+    ///      dropping that term, or any reduction of the metered span of that size or more, falls outside it.
+    int256 internal constant OUTSIDE_MIN = -4_000;
+    int256 internal constant OUTSIDE_MAX = 14_000;
     uint256 internal constant SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
     // sink modes
@@ -61,7 +68,9 @@ contract GasCapDelegateSinkHandler is Test {
     uint256 public depositedEth;
 
     uint256 public capViolations; // accepted at gasprice > basefee + 2 gwei, or rejected with the wrong error
-    uint256 public chargeViolations; // charge above min((metered + overhead) * cap, maxCharge) or not the formula
+    uint256 public chargeViolations; // charge outside min((metered + overhead) * gasprice, maxCharge) for the
+    // independently observed metered window, above the cap ceiling, or not the formula
+    uint256 public creditViolations; // NoCredits although the integrator could afford the largest possible charge
     uint256 public bindingViolations; // substitution not refused with SinkMismatch, or a rogue moved funds
     uint256 public stateOnRevertViolations; // something moved on a reverted sweep
     uint256 public ethAcceptViolations; // forwarder, delegate or a delegated stealth accepted ETH
@@ -74,6 +83,17 @@ contract GasCapDelegateSinkHandler is Test {
     uint256 public mismatches;
     uint256 public lyingSettled;
     uint256 public atCapExact;
+    uint256 public noCreditRejects;
+    uint256 public affordableBelowMax; // settled with credits below maxCharge but above the actual charge
+
+    // last sweep, for the concrete regression tests
+    uint256 public lastGp;
+    uint256 public lastCap;
+    uint256 public lastCharge;
+    uint256 public lastSpent;
+    uint256 public lastSettleGas;
+    uint256 public lastDataLen;
+    uint256 public lastMaxCharge;
 
     constructor(
         StealthForwarder fwd_,
@@ -119,8 +139,22 @@ contract GasCapDelegateSinkHandler is Test {
     // ------------------------------------------------------------------ integrator and relayer actions
 
     function depositEth(uint256 i, uint256 amt) external {
+        _deposit(i % 2, bound(amt, 1, 2 ether));
+    }
+
+    /// @dev Refunds an integrator in full and deposits a small amount back, so later sweeps run with credits around
+    ///      the actual charge: some below it (NoCredits is right), some between it and maxCharge (must settle).
+    function lowCredits(uint256 i, uint256 amt) external {
         i = i % 2;
-        amt = bound(amt, 1, 2 ether);
+        _refund(i);
+        _deposit(i, bound(amt, 1, 0.02 ether));
+    }
+
+    function refund(uint256 i) external {
+        _refund(i % 2);
+    }
+
+    function _deposit(uint256 i, uint256 amt) internal {
         (,,,, uint64 refundAt) = tank.accounts(integrators[i]);
         if (refundAt != 0) return; // a pending refund would sweep it right back; keep the books simple
         vm.deal(integrators[i], amt);
@@ -129,8 +163,7 @@ contract GasCapDelegateSinkHandler is Test {
         depositedEth += amt;
     }
 
-    function refund(uint256 i) external {
-        i = i % 2;
+    function _refund(uint256 i) internal {
         address a = integrators[i];
         (,,,, uint64 refundAt) = tank.accounts(a);
         if (refundAt == 0) {
@@ -196,7 +229,10 @@ contract GasCapDelegateSinkHandler is Test {
         s.gp = bound(tipSeed, baseFee, s.cap + 1 gwei);
         if (tipSeed % 7 == 0) s.gp = s.cap; // the boundary itself, often
         vm.txGasPrice(s.gp);
-        s.maxCharge = bound(chargeSeed, 1, 0.05 ether);
+        // Up to 0.2 ether: most sweeps are charged by the metered formula, some hit maxCharge.
+        s.maxCharge = bound(chargeSeed, 1, 0.2 ether);
+        lastGp = s.gp;
+        lastCap = s.cap;
 
         _run(s);
     }
@@ -229,6 +265,10 @@ contract GasCapDelegateSinkHandler is Test {
         uint256 owed0 = tank.owedEth(relayer);
         uint256 ep0 = eph.balanceOf(address(ep));
 
+        // Independent observation of what GasTank.settle itself burns for this voucher, so the metered span of the
+        // forwarder can be bounded from both sides by what the relayer actually spent.
+        uint256 settleGas = _drySettleGas(sp, digest);
+
         vm.prank(relayer);
         uint256 g0 = gasleft();
         (bool ok, bytes memory ret) = address(fwd).call(data);
@@ -255,15 +295,24 @@ contract GasCapDelegateSinkHandler is Test {
             return;
         }
         if (!ok) {
-            // Only a short tank may refuse a sweep at or under the cap.
-            if (sel != GasTank.NoCredits.selector || credits0 >= s.maxCharge) {
-                if (sel == GasTank.GasPriceAboveCap.selector) {
-                    capViolations++;
-                    lastUnexpected = abi.encode(ok, ret, s.gp, s.cap, s.mode);
-                } else {
-                    unexpectedReverts++;
-                    lastUnexpected = ret;
+            if (sel == GasTank.NoCredits.selector) {
+                // Only a short tank may refuse a sweep at or under the cap: the credits must be below the actual
+                // charge. The metered span is at most what the call spent, so the actual charge is at most
+                // min((spent + calldata * 16 + overhead) * gasprice, maxCharge); credits at or above that could
+                // pay any charge this sweep can produce, and NoCredits is then wrong.
+                noCreditRejects++;
+                uint256 most = (spent + data.length * 16 + overhead) * s.gp;
+                if (most > s.maxCharge) most = s.maxCharge;
+                if (credits0 >= most) {
+                    creditViolations++;
+                    lastUnexpected = abi.encode(credits0, most, s.gp, s.maxCharge);
                 }
+            } else if (sel == GasTank.GasPriceAboveCap.selector) {
+                capViolations++;
+                lastUnexpected = abi.encode(ok, ret, s.gp, s.cap, s.mode);
+            } else {
+                unexpectedReverts++;
+                lastUnexpected = ret;
             }
             _checkUntouched(s, w.recipient, digest, credits0, owed0, ep0);
             return;
@@ -272,12 +321,26 @@ contract GasCapDelegateSinkHandler is Test {
         okSweeps++;
         if (s.gp == s.cap) atCapExact++;
         uint256 charge = tank.owedEth(relayer) - owed0;
+        if (credits0 < s.maxCharge) affordableBelowMax++;
         if (credits0 - ethCredits(s.who) != charge) chargeViolations++;
-        // charge = min(metered * gp, maxCharge), metered <= spent + calldata * 16 + overhead, gp <= cap
-        uint256 ceiling = (spent + data.length * 16 + overhead) * s.cap;
-        if (charge > s.maxCharge || charge > ceiling) chargeViolations++;
+        // Cap ceiling: gp <= cap and metered <= spent + calldata * 16, so charge <= (spent + calldata*16 + overhead)
+        // * (basefee + 2 gwei).
+        if (charge > (spent + data.length * 16 + overhead) * s.cap) chargeViolations++;
+        // Exact formula on an independently observed window: charge = min((metered + overhead) * gp, maxCharge)
+        // with metered = span + calldata * 16 and span = spent - settleGas - r, r in [OUTSIDE_MIN, OUTSIDE_MAX].
+        // A zero charge, or a metered value short by the calldata term or more, falls below lo.
+        (uint256 lo, uint256 hi) = chargeWindow(spent, settleGas, data.length, s.gp, s.maxCharge);
+        if (settleGas == 0 || charge < lo || charge > hi) {
+            chargeViolations++;
+            lastUnexpected = abi.encode(charge, lo, hi, spent, settleGas, data.length, s.gp, s.maxCharge);
+        }
         if (charge != s.maxCharge && charge % s.gp != 0) chargeViolations++;
         chargedTotal += charge;
+        lastCharge = charge;
+        lastSpent = spent;
+        lastSettleGas = settleGas;
+        lastDataLen = data.length;
+        lastMaxCharge = s.maxCharge;
 
         if (eph.balanceOf(s.stealth) != 0) stateOnRevertViolations++;
         if (fwd.executedAt(digest) == 0) stateOnRevertViolations++;
@@ -297,6 +360,36 @@ contract GasCapDelegateSinkHandler is Test {
         }
         if (ep.depositor(s.pre) != w.recipient) bindingViolations++;
         sweptTotal += s.amount;
+    }
+
+    /// @notice Bounds on a correct charge for a sweep that spent `spent` gas at the relayer, given the measured
+    ///         settle cost: lo and hi are min((metered + overhead) * gp, maxCharge) at the two ends of the window.
+    function chargeWindow(uint256 spent, uint256 settleGas, uint256 dataLen, uint256 gp, uint256 maxCharge)
+        public
+        view
+        returns (uint256 lo, uint256 hi)
+    {
+        int256 base = int256(spent) - int256(settleGas);
+        int256 spanLo = base - OUTSIDE_MAX;
+        int256 spanHi = base - OUTSIDE_MIN;
+        if (spanLo < 0) spanLo = 0;
+        if (spanHi > int256(spent)) spanHi = int256(spent);
+        lo = (uint256(spanLo) + dataLen * 16 + overhead) * gp;
+        hi = (uint256(spanHi) + dataLen * 16 + overhead) * gp;
+        if (lo > maxCharge) lo = maxCharge;
+        if (hi > maxCharge) hi = maxCharge;
+    }
+
+    /// @dev Gas GasTank.settle burns for this voucher, measured as the forwarder with gasUsed 0 on a state snapshot
+    ///      that is rolled back right after. 0 if the dry run reverts (the real sweep then cannot settle either: a
+    ///      zero gasUsed asks for the smallest charge).
+    function _drySettleGas(Sponsor memory sp, bytes32 digest) internal returns (uint256 g) {
+        uint256 snap = vm.snapshotState();
+        vm.prank(address(fwd));
+        uint256 g0 = gasleft();
+        (bool ok,) = address(tank).call(abi.encodeCall(GasTank.settle, (sp, digest, relayer, 0)));
+        g = ok ? g0 - gasleft() : 0;
+        vm.revertToState(snap);
     }
 
     function _route(Sweep memory s, address signedClone)
@@ -383,8 +476,11 @@ contract GasCapDelegateSinkHandler is Test {
 
 /// @notice C-181. Stateful invariants for GasTank and StealthDelegate on the sponsored withdrawToSink path:
 ///   1. fee cap: no sweep is ever charged at a gas price above basefee + 2 gwei, a sweep above it always reverts
-///      GasPriceAboveCap, and every charge is min(metered * gasprice, maxCharge) with metered gas bounded by what the
-///      relayer actually spent, so no charge exceeds (gas + overhead) * (basefee + 2 gwei)
+///      GasPriceAboveCap, and every charge is min((metered + overhead) * gasprice, maxCharge) with the metered span
+///      bounded from both sides by what the relayer spent minus an independently measured settle cost, so a zero or
+///      short metering fails and no charge exceeds (gas + overhead) * (basefee + 2 gwei). NoCredits is accepted only
+///      when the credits are below the largest charge the sweep could produce, and sweeps with credits between the
+///      actual charge and maxCharge must settle
 ///   2. IStealthSink binding: padded params, another honest sink and a rogue sink that names another address are all
 ///      refused with SinkMismatch and move nothing; a rogue sink that names the signed clone cannot take the funds,
 ///      which reach the entrypoint under the signed precommitment and from the signed clone only
@@ -427,7 +523,7 @@ contract GasCapDelegateSinkInvariant is Base {
         // Fixed senders keep the fuzzer from sending as addresses the handler later deploys to or delegates.
         targetSender(address(0x5E4D01));
         targetSender(address(0x5E4D02));
-        bytes4[] memory sel = new bytes4[](8);
+        bytes4[] memory sel = new bytes4[](9);
         sel[0] = GasCapDelegateSinkHandler.sweep.selector;
         sel[1] = GasCapDelegateSinkHandler.sweep.selector; // weighted: sweeps are the point
         sel[2] = GasCapDelegateSinkHandler.depositEth.selector;
@@ -436,6 +532,7 @@ contract GasCapDelegateSinkInvariant is Base {
         sel[5] = GasCapDelegateSinkHandler.pokeEth.selector;
         sel[6] = GasCapDelegateSinkHandler.strayPull.selector;
         sel[7] = GasCapDelegateSinkHandler.warp.selector;
+        sel[8] = GasCapDelegateSinkHandler.lowCredits.selector;
         targetSelector(FuzzSelector(address(h), sel));
     }
 
@@ -443,8 +540,11 @@ contract GasCapDelegateSinkInvariant is Base {
 
     function invariant_gasCapHeld() public {
         assertEq(h.capViolations(), 0, "sweep accepted above basefee + 2 gwei or rejected with the wrong error");
-        assertEq(h.chargeViolations(), 0, "charge broke min(metered * gasprice, maxCharge) or the cap ceiling");
-        if (h.unexpectedReverts() != 0 || h.capViolations() != 0) emit log_bytes(h.lastUnexpected());
+        if (h.unexpectedReverts() + h.capViolations() + h.chargeViolations() + h.creditViolations() != 0) {
+            emit log_bytes(h.lastUnexpected());
+        }
+        assertEq(h.chargeViolations(), 0, "charge broke min((metered + overhead) * gasprice, maxCharge) or the cap");
+        assertEq(h.creditViolations(), 0, "NoCredits although the credits covered any possible charge");
         assertEq(h.unexpectedReverts(), 0, "sweep under the cap with enough credits reverted");
     }
 
@@ -514,6 +614,7 @@ contract GasCapDelegateSinkInvariant is Base {
         assertEq(address(tank).balance, 0, "ETH stuck in the tank after full drain");
         assertEq(h.stateOnRevertViolations(), 0);
         assertEq(h.chargeViolations(), 0);
+        assertEq(h.creditViolations(), 0);
     }
 
     /// @dev Concrete walk through every handler path so a broken harness fails even if the fuzzer misses one.
@@ -525,9 +626,31 @@ contract GasCapDelegateSinkInvariant is Base {
         assertEq(h.mismatches(), 3);
         assertEq(h.okSweeps(), 2);
         assertEq(h.lyingSettled(), 1);
-        // one wei over the cap: refused, nothing moves
-        h.sweep(5e18, 30 gwei, type(uint256).max, 0.01 ether, 0, 0);
-        assertEq(h.capRejects() + h.okSweeps(), 3);
+        // exactly one wei over the cap (cap + 1 is inside the bound range and not a multiple of 7): refused
+        h.sweep(5e18, 30 gwei, 32 gwei + 1, 0.01 ether, 0, 0);
+        assertEq(h.lastCap(), 32 gwei);
+        assertEq(h.lastGp(), 32 gwei + 1);
+        assertEq(h.capRejects(), 1);
+        assertEq(h.okSweeps(), 2);
+
+        // credits below maxCharge but above the actual charge: must settle (0.005 ETH credits, maxCharge 0.01 ETH,
+        // gas price 3 gwei, so the charge is about 0.0015 ETH)
+        h.lowCredits(0, 0.005 ether);
+        assertEq(h.ethCredits(0), 0.005 ether);
+        h.sweep(2e18, 1 gwei, 7, 0.01 ether, 0, 0);
+        assertEq(h.lastGp(), 3 gwei);
+        assertEq(h.okSweeps(), 3);
+        assertEq(h.affordableBelowMax(), 1);
+        assertLt(h.lastCharge(), 0.005 ether);
+        assertEq(h.ethCredits(0), 0.005 ether - h.lastCharge());
+        // credits below the actual charge: NoCredits, nothing moves
+        h.lowCredits(1, 1);
+        h.sweep(2e18, 1 gwei, 7, 0.01 ether, 1, 0);
+        assertEq(h.noCreditRejects(), 1);
+        assertEq(h.okSweeps(), 3);
+        assertEq(h.creditViolations(), 0);
+        assertEq(h.unexpectedReverts(), 0);
+
         h.depositEth(0, 1 ether);
         h.pokeEth(0, 1);
         h.pokeEth(1, 1);
@@ -542,5 +665,27 @@ contract GasCapDelegateSinkInvariant is Base {
         invariant_tankEthExact();
         invariant_noEthElsewhere();
         afterInvariant();
+    }
+
+    /// @dev Regression for the metering check: on a real uncapped sweep, the observed charge sits inside the window,
+    ///      and the charges a broken forwarder would produce (no metering at all, the calldata term dropped, the
+    ///      calldata term counted twice, or a metered span short by 20k gas) all fall outside it.
+    function test_meteringWindowRejectsShortMetering() public {
+        h.sweep(1_000e18, 10 gwei, 7, 0.2 ether, 0, 0); // honest, gp = cap = 12 gwei, maxCharge far above the charge
+        assertEq(h.okSweeps(), 1);
+        uint256 gp = h.lastGp();
+        uint256 charge = h.lastCharge();
+        assertLt(charge, h.lastMaxCharge(), "sweep was capped, pick a larger maxCharge");
+        (uint256 lo, uint256 hi) =
+            h.chargeWindow(h.lastSpent(), h.lastSettleGas(), h.lastDataLen(), gp, h.lastMaxCharge());
+        assertGe(charge, lo);
+        assertLe(charge, hi);
+        uint256 calldataCharge = h.lastDataLen() * 16 * gp;
+        assertGt(calldataCharge, 20_000 * gp);
+        assertLt(uint256(0), lo, "zero metering");
+        assertLt(charge - calldataCharge, lo, "calldata term dropped");
+        assertGt(charge + calldataCharge, hi, "calldata term counted twice");
+        assertLt(charge - 20_000 * gp, lo, "metered span short by 20k gas");
+        assertEq(h.chargeViolations(), 0);
     }
 }

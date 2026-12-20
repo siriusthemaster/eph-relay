@@ -44,6 +44,32 @@ contract C181AnySink is IStealthSink {
     }
 }
 
+/// @dev An IStealthSink whose sinkAddress always reverts with the 36 bytes it was given (a selector and one word).
+contract C181RevertingSink is IStealthSink {
+    bytes4 public errSel;
+    bytes32 public errWord;
+    uint256 public settleCalls;
+
+    function set(bytes4 sel, bytes32 word) external {
+        errSel = sel;
+        errWord = word;
+    }
+
+    function sinkAddress(bytes calldata) external view returns (address) {
+        bytes4 sel = errSel;
+        bytes32 word = errWord;
+        assembly {
+            mstore(0, sel)
+            mstore(4, word)
+            revert(0, 36)
+        }
+    }
+
+    function settle(bytes calldata, address[] calldata) external {
+        settleCalls++;
+    }
+}
+
 /// @title GasCapSinkDelegateSymbolic
 /// @notice C-181. Halmos symbolic equivalence checks for GasTank and StealthDelegate: each check compares the
 ///         production contract against a short reference model over all inputs in the stated ranges.
@@ -58,12 +84,21 @@ contract C181AnySink is IStealthSink {
 ///                                     does (gas price at or under the cap, enough credits), moves exactly the model
 ///                                     charge min((gas + overhead) * gasprice, maxCharge), and an accepted charge is
 ///                                     never above (gas + overhead) * (basefee + 2 gwei)
+///                                     (this drives settle() directly, so the forwarder's own metering of gasUsed
+///                                     is outside it; GasCapDelegateSink.invariant.t.sol checks that metering
+///                                     against an independently measured gas window)
 /// IStealthSink binding:
 ///   2. check_sinkNonSubstitutable     for any sink reporting any address other than the signed recipient,
 ///                                     withdrawToSink reverts SinkMismatch (the whole call reverts, nothing moves)
 ///   2b. check_sinkBindingIsOnlyGate   a sink reporting exactly the signed recipient passes the binding and stops at
-///                                     the stealth signature check (2 and 2b together: SinkMismatch if and only if
-///                                     sinkAddress(params) != w.recipient, for any IStealthSink implementation)
+///                                     the stealth signature check (2 and 2b together: for any IStealthSink whose
+///                                     sinkAddress returns normally, SinkMismatch if and only if
+///                                     sinkAddress(params) != w.recipient)
+///   2c. check_sinkRevertPropagates    a sink whose sinkAddress reverts makes withdrawToSink revert with exactly that
+///                                     revert data (any selector, SinkMismatch included) before anything runs, so
+///                                     such a sink can only fail the call, never route funds. 2, 2b and 2c are
+///                                     proved for the harness sinks above; a sink that returns normally is fully
+///                                     described by the address it returns, so 2 and 2b cover every such sink
 /// StealthDelegate:
 ///   3. check_delegatePullEquivalence  pull() equals the model "only the forwarder, then transfer(to, amount)":
 ///                                     same success set, same balances, returns true, OnlyForwarder otherwise
@@ -224,6 +259,20 @@ contract GasCapSinkDelegateSymbolic is Test {
         assertEq(_ethCredits(INTEGRATOR), 1 ether - charge);
     }
 
+    /// @dev Concrete twin of check 2c: a sink that reverts with SinkMismatch, and one that reverts with an unrelated
+    ///      error, both make withdrawToSink revert with the sink's own bytes.
+    function test_concrete_sinkRevertPropagates() public {
+        bytes4[2] memory sels = [StealthForwarder.SinkMismatch.selector, bytes4(0xdeadbeef)];
+        for (uint256 i = 0; i < 2; i++) {
+            (bool ok, bytes memory ret, C181RevertingSink rs, bytes32 digest) =
+                _toRevertingSink(sels[i], bytes32(uint256(0xabc + i)), RELAYER);
+            assertFalse(ok);
+            assertEq(ret, abi.encodePacked(sels[i], bytes32(uint256(0xabc + i))));
+            assertEq(rs.settleCalls(), 0);
+            assertEq(fwd.executedAt(digest), 0);
+        }
+    }
+
     function test_concrete_delegateAndForwarderRejectEth() public {
         vm.deal(address(this), 2);
         (bool a,) = address(delegate).call{value: 1}("");
@@ -287,14 +336,43 @@ contract GasCapSinkDelegateSymbolic is Test {
     }
 
     /// @dev Match branch: a sink that reports exactly the signed recipient only gets past the binding to the stealth
-    ///      signature check (an empty signature here). With the branch above this is the full equivalence:
-    ///      SinkMismatch if and only if sinkAddress(params) != w.recipient, for any IStealthSink implementation.
+    ///      signature check (an empty signature here). With the branch above this is the full equivalence for sinks
+    ///      whose sinkAddress returns normally: SinkMismatch if and only if sinkAddress(params) != w.recipient. A
+    ///      reverting sinkAddress is covered by check_sinkRevertPropagates.
     ///      The amount is concrete: with fee 0 it cannot affect the gate, and a symbolic amount inside the EIP-712
     ///      digest times out the replay-map lookup under Halmos 0.3.3 (recipient and relayer stay symbolic).
     function check_sinkBindingIsOnlyGate(address signedRecipient, address relayer) public {
         (bool ok, bytes4 sel) = _toAnySink(signedRecipient, signedRecipient, 1_000e18, relayer);
         assert(!ok);
         assert(sel == ECDSA.BadSignature.selector);
+    }
+
+    /// @dev Reverting branch: whatever a sink reverts with in sinkAddress (a symbolic selector and word, which can
+    ///      be SinkMismatch or any other error), withdrawToSink reverts with exactly those bytes, settle never runs
+    ///      and the withdrawal is not recorded.
+    function check_sinkRevertPropagates(bytes4 errSel, bytes32 errWord, address relayer) public {
+        (bool ok, bytes memory ret, C181RevertingSink rs, bytes32 digest) =
+            _toRevertingSink(errSel, errWord, relayer);
+        assert(!ok);
+        assert(keccak256(ret) == keccak256(abi.encodePacked(errSel, errWord)));
+        assert(rs.settleCalls() == 0);
+        assert(fwd.executedAt(digest) == 0);
+    }
+
+    function _toRevertingSink(bytes4 errSel, bytes32 errWord, address relayer)
+        internal
+        returns (bool ok, bytes memory ret, C181RevertingSink rs, bytes32 digest)
+    {
+        rs = new C181RevertingSink();
+        rs.set(errSel, errWord);
+        StealthForwarder.Withdrawal memory w = _sinkWithdrawal(address(0xC10E), 1_000e18);
+        digest = fwd.hashWithdrawal(w);
+        StealthForwarder.Pull memory p;
+        Sponsor memory sp;
+        vm.prank(relayer);
+        (ok, ret) = address(fwd).call(
+            abi.encodeCall(StealthForwarder.withdrawToSink, (w, "", p, 0, sp, IStealthSink(address(rs)), ""))
+        );
     }
 
     function _toAnySink(address signedRecipient, address reported, uint128 amount, address relayer)
