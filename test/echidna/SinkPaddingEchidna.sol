@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {IStealthSink} from "../../src/sinks/IStealthSink.sol";
+import {PrivacyPoolsSink} from "../../src/sinks/PrivacyPoolsSink.sol";
+import {MockPPEntrypoint} from "../mocks/MockPPEntrypoint.sol";
+import {PlainToken} from "../mocks/Mocks.sol";
+import {RogueSink} from "../mocks/RogueSink.sol";
+
+/// @title SinkPaddingEchidna
+/// @notice C-178 stateful property harness for sinkParams zero-byte padding and unbound sink substitution.
+///         Written for Echidna (echidna_* boolean properties, no cheatcodes) and also driven by Foundry through
+///         test/invariant/SinkPaddingEchidna.invariant.t.sol, so it runs in plain `forge test` too.
+///
+/// Run with Echidna (not installed on the machine this was written on, see the C-178 report):
+///   echidna test/echidna/SinkPaddingEchidna.sol --contract SinkPaddingEchidna --config echidna.yaml
+///
+/// Model: four signed payments (precommitments 1..4, recovery fixed). Funds only ever enter a signed clone through
+/// fund(). The fuzzer may settle any params, padded with any number of zero bytes, through the honest sink, and
+/// may point a rogue sink at any address and call its settle. Padded clones are never funded here, so a padded
+/// settle can only deploy an empty clone. Properties:
+///   echidna_conservation       every unit sent to a signed clone is still at that clone or in the pool note of
+///                              the signed precommitment, nowhere else
+///   echidna_padding_distinct   no padded params ever mapped to a signed clone address
+///   echidna_rogue_never_paid   the rogue sink never received or moved a token
+///   echidna_pool_only_signed   the pool only ever recorded deposits under the four signed precommitments, made by
+///                              their signed clones
+contract SinkPaddingEchidna {
+    address internal constant REC = address(0xC178);
+    uint256 internal constant N = 4;
+
+    MockPPEntrypoint public ep;
+    PrivacyPoolsSink public sink;
+    PlainToken public token;
+    RogueSink public rogue;
+
+    mapping(uint256 => uint256) public funded;
+    bool public paddingCollision;
+    bool public foreignDeposit;
+
+    constructor() {
+        ep = new MockPPEntrypoint();
+        sink = new PrivacyPoolsSink(address(ep));
+        token = new PlainToken();
+        rogue = new RogueSink();
+        rogue.set(address(0), address(token));
+    }
+
+    function _pre(uint256 seed) internal pure returns (uint256) {
+        return 1 + (seed % N);
+    }
+
+    function _params(uint256 pre) internal pure returns (bytes memory) {
+        return abi.encode(pre, REC);
+    }
+
+    function _pad(bytes memory p, uint256 k) internal pure returns (bytes memory) {
+        return bytes.concat(p, new bytes(k));
+    }
+
+    function _tokens() internal view returns (address[] memory t) {
+        t = new address[](1);
+        t[0] = address(token);
+    }
+
+    // ------------------------------------------------------------------ actions
+
+    function fund(uint256 seed, uint96 amount) external {
+        uint256 pre = _pre(seed);
+        uint256 a = uint256(amount) % 1e30;
+        if (a == 0) return;
+        token.mint(sink.sinkAddress(_params(pre)), a);
+        funded[pre] += a;
+    }
+
+    function settleSigned(uint256 seed) external {
+        uint256 pre = _pre(seed);
+        address clone = sink.sinkAddress(_params(pre));
+        uint256 had = token.balanceOf(clone);
+        try sink.settle(_params(pre), _tokens()) {
+            if (had != 0 && ep.depositor(pre) != clone) foreignDeposit = true;
+        } catch {}
+    }
+
+    function settlePadded(uint256 seed, uint8 k) external {
+        uint256 pre = _pre(seed);
+        bytes memory padded = _pad(_params(pre), 1 + (uint256(k) % 96));
+        for (uint256 i = 1; i <= N; ++i) {
+            if (sink.sinkAddress(padded) == sink.sinkAddress(_params(i))) paddingCollision = true;
+        }
+        try sink.settle(padded, _tokens()) {} catch {}
+    }
+
+    function rogueAim(uint256 seed, address arbitrary, bool atClone) external {
+        address target = atClone ? sink.sinkAddress(_params(_pre(seed))) : arbitrary;
+        rogue.set(target, address(token));
+    }
+
+    function rogueSettle(uint256 seed) external {
+        rogue.settle(_params(_pre(seed)), _tokens());
+    }
+
+    // ------------------------------------------------------------------ properties
+
+    function echidna_conservation() public view returns (bool) {
+        for (uint256 pre = 1; pre <= N; ++pre) {
+            address clone = sink.sinkAddress(_params(pre));
+            if (token.balanceOf(clone) + ep.notes(pre, address(token)) != funded[pre]) return false;
+        }
+        return true;
+    }
+
+    function echidna_padding_distinct() public view returns (bool) {
+        return !paddingCollision;
+    }
+
+    function echidna_rogue_never_paid() public view returns (bool) {
+        return token.balanceOf(address(rogue)) == 0 && !rogue.stealOk();
+    }
+
+    function echidna_pool_only_signed() public view returns (bool) {
+        if (foreignDeposit) return false;
+        for (uint256 pre = 1; pre <= N; ++pre) {
+            address d = ep.depositor(pre);
+            if (d != address(0) && d != sink.sinkAddress(_params(pre))) return false;
+        }
+        return true;
+    }
+}
