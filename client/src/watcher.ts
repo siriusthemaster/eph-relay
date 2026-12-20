@@ -46,12 +46,18 @@ export interface ChainOps {
   waitReceipt(hash: Hex): Promise<"success" | "reverted">;
   /** Optional honest answer: relay the challenged withdrawal itself (it was executable when posted). */
   execute?(ev: ChallengeEvent): Promise<Hex>;
+  /**
+   * Optional new-block subscription. When present, start() wakes the scan loop and any open challenge waiting for a
+   * state change as soon as a block arrives, instead of waiting out pollMs. pollMs stays as the fallback if the
+   * subscription stalls. Returns an unsubscribe function.
+   */
+  onBlock?(cb: (blockNumber: bigint) => void): () => void;
 }
 
 export type WatcherLog = (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
 
 export type WatcherConfig = {
-  /** Poll interval for new blocks and for re-checking an open challenge. */
+  /** Fallback interval for new blocks and for re-checking an open challenge when no block event arrives first. */
   pollMs: number;
   /** Blocks scanned back on start. Default covers CHALLENGE_WINDOW_MAX (1 h) + LATE_GRACE on mainnet twice over. */
   lookbackBlocks: bigint;
@@ -120,6 +126,10 @@ export class ChallengeWatcher {
   readonly outcomes = new Map<string, Outcome>();
   private stopped = false;
   private loop?: Promise<void>;
+  private unsubscribe?: () => void;
+  /** Resolvers waiting for the next block (or stop). */
+  private readonly blockWaiters = new Set<() => void>();
+  private readonly outcomeListeners = new Set<(key: string, outcome: Outcome) => void>();
 
   constructor(readonly ops: ChainOps, cfg: Partial<WatcherConfig> = {}) {
     this.cfg = { ...DEFAULT_WATCHER_CONFIG, ...cfg };
@@ -149,6 +159,7 @@ export class ChallengeWatcher {
         this.cfg.log("warn", "challenge received", { digest: ev.digest, tx: ev.txHash, block: ev.blockNumber.toString() });
         const p = this.handle(ev).then((o) => {
           this.outcomes.set(k, o);
+          for (const l of [...this.outcomeListeners]) l(k, o);
           this.cfg.log(o === "rebutted" || o === "executed" ? "info" : "error", `challenge closed: ${o}`, { digest: ev.digest });
           return o;
         });
@@ -166,16 +177,67 @@ export class ChallengeWatcher {
     return this.outcomes;
   }
 
+  /** Subscribe to closed challenges. Returns an unsubscribe function. */
+  onOutcome(listener: (key: string, outcome: Outcome) => void): () => void {
+    this.outcomeListeners.add(listener);
+    return () => void this.outcomeListeners.delete(listener);
+  }
+
+  /**
+   * Resolves when the challenge `key` closes (or, without a key, when any challenge closes). Resolves at once if it
+   * already has. Event-driven: callers never need to poll `outcomes`.
+   */
+  waitForOutcome(key?: string): Promise<[string, Outcome]> {
+    if (key !== undefined) {
+      const o = this.outcomes.get(key);
+      if (o) return Promise.resolve([key, o]);
+    } else {
+      const first = this.outcomes.entries().next();
+      if (!first.done) return Promise.resolve(first.value);
+    }
+    return new Promise((resolve) => {
+      const off = this.onOutcome((k, o) => {
+        if (key !== undefined && k !== key) return;
+        off();
+        resolve([k, o]);
+      });
+    });
+  }
+
+  /** Signal a new block: wakes the scan loop and every handler waiting to re-check state. */
+  notifyBlock(): void {
+    const ws = [...this.blockWaiters];
+    this.blockWaiters.clear();
+    for (const w of ws) w();
+  }
+
+  /** Wait for the next block event, stop(), or the fallback `ms`, whichever comes first. */
+  private nextBlockOr(ms: number): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const fin = () => {
+        if (done) return;
+        done = true;
+        this.blockWaiters.delete(fin);
+        resolve();
+      };
+      this.blockWaiters.add(fin);
+      this.cfg.sleep(ms).then(fin, fin);
+    });
+  }
+
   start(): void {
     if (this.loop) return;
     this.stopped = false;
+    this.unsubscribe = this.ops.onBlock?.(() => this.notifyBlock());
     this.loop = (async () => {
       let fails = 0;
       while (!this.stopped) {
         try {
           await this.scanOnce();
           fails = 0;
-          await this.cfg.sleep(this.cfg.pollMs);
+          await this.nextBlockOr(this.cfg.pollMs);
         } catch (e) {
           fails++;
           this.cfg.log("warn", "scan failed, backing off", { attempt: fails, error: short(e) });
@@ -187,6 +249,9 @@ export class ChallengeWatcher {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.notifyBlock(); // wake the loop and any handler waiting for a block, so stop() does not wait out pollMs
     await this.loop;
     this.loop = undefined;
     await Promise.allSettled(this.jobs.values());
@@ -223,12 +288,12 @@ export class ChallengeWatcher {
               if ((await this.ops.waitReceipt(h)) === "success") return "executed";
               this.cfg.log("warn", "relay of challenged withdrawal reverted, re-checking", { tx: h });
             }
-            await this.cfg.sleep(this.cfg.pollMs); // re-check: it becomes provable the moment it stops being executable
+            await this.nextBlockOr(this.cfg.pollMs); // re-check on the next block: it becomes provable once it stops being executable
             continue;
           }
           if (name === "ProbeGas") {
             bump *= 2n;
-            await this.cfg.sleep(this.cfg.pollMs);
+            await this.nextBlockOr(this.cfg.pollMs);
             continue;
           }
           throw e; // transient
@@ -326,6 +391,9 @@ export function viemOps(relayer: Relayer, params: Address, opts: { onExecutable?
     async waitReceipt(hash) {
       return (await pub.waitForTransactionReceipt({ hash })).status;
     },
+    // eth_subscribe("newHeads") on a WebSocket transport, viem's block poller on HTTP. Errors are ignored: the
+    // watcher falls back to pollMs, so a dropped subscription delays an answer but never loses one.
+    onBlock: (cb) => pub.watchBlockNumber({ onBlockNumber: (n) => cb(n), onError: () => {}, emitMissed: false }),
   };
   if (opts.onExecutable !== false) {
     ops.execute = async (ev) => relayer.submit({ withdrawal: ev.withdrawal, stealthSig: ev.stealthSig, pull: ev.pull }, relayer.quoteFee(ev.withdrawal));

@@ -162,9 +162,55 @@ test("scan: a failed getLogs range is retried, not skipped", async () => {
 test("start/stop loop survives scan errors", async () => {
   let n = 0;
   const f = fake({ blockNumber: async () => { if (n++ < 2) throw new Error("down"); return 100n; }, logs: [ev(9, 99n)] });
-  const w = new ChallengeWatcher(f, { ...cfg(f), sleep: async () => new Promise((r) => setTimeout(r, 1)) });
+  // setImmediate yields to the event loop without any wall-clock wait; the outcome is awaited as an event.
+  const w = new ChallengeWatcher(f, { ...cfg(f), sleep: () => new Promise<void>((r) => setImmediate(r)) });
   w.start();
-  for (let i = 0; i < 200 && w.outcomes.size === 0; i++) await new Promise((r) => setTimeout(r, 5));
+  const [, o] = await w.waitForOutcome();
   await w.stop();
-  assert.equal([...w.outcomes.values()][0], "rebutted");
+  assert.equal(o, "rebutted");
+});
+
+test("event-driven: a new block wakes the scan loop, the poll timer never fires, stop() does not wait for it", async () => {
+  let head = 100n;
+  const logs = [ev(20, 99n)];
+  let emit!: (n: bigint) => void;
+  let unsubscribed = 0;
+  const f = fake({ blockNumber: async () => head, logs });
+  f.onBlock = (cb) => { emit = cb; return () => void unsubscribed++; };
+  const timers: number[] = [];
+  // The fallback poll timer never resolves: anything the watcher sees after the first scan came from a block event.
+  const w = new ChallengeWatcher(f, { ...cfg(f), pollMs: 4_000, sleep: (ms: number) => { timers.push(ms); return new Promise<void>(() => {}); } });
+  w.start();
+  assert.equal((await w.waitForOutcome(ChallengeWatcher.key(logs[0])))[1], "rebutted");
+  const late = ev(21, 101n);
+  logs.push(late);
+  head = 101n;
+  emit(101n);
+  assert.equal((await w.waitForOutcome(ChallengeWatcher.key(late)))[1], "rebutted");
+  assert.ok(timers.every((ms) => ms === 4_000), "only the fallback poll timer was armed");
+  await w.stop(); // would hang if stop() waited for the never-resolving poll timer
+  assert.equal(unsubscribed, 1);
+  assert.equal(f.sent.length, 2);
+});
+
+test("event-driven: a still-executable challenge is re-checked on the next block, not after pollMs", async () => {
+  let executable = true;
+  const f = fake({ estimateProve: async () => { if (executable) throw revert("StillExecutable"); return 90_000n; } });
+  const w = new ChallengeWatcher(f, { ...cfg(f), executeWhenExecutable: false, sleep: () => new Promise<void>(() => {}) });
+  const p = w.handle(ev(22));
+  await new Promise<void>((r) => setImmediate(r));
+  assert.equal(f.sent.length, 0, "nothing sent while executable");
+  executable = false;
+  w.notifyBlock();
+  assert.equal(await p, "rebutted");
+  assert.equal(f.sent.length, 1);
+});
+
+test("waitForOutcome resolves at once for an outcome that already exists", async () => {
+  const f = fake({ logs: [ev(23, 99n)] });
+  const w = new ChallengeWatcher(f, cfg(f));
+  await w.scanOnce();
+  await w.drain();
+  assert.equal((await w.waitForOutcome())[1], "rebutted");
+  assert.equal((await w.waitForOutcome(ChallengeWatcher.key(ev(23, 99n))))[1], "rebutted");
 });

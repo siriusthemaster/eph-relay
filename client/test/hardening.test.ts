@@ -136,12 +136,14 @@ test("no receipt in time: 202 pending, counted unconfirmed, nonce stays blocked"
 test("in-flight lock: two concurrent requests for one (stealth, nonce) never both reach validate", async () => {
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const inValidate = new Promise<void>((r) => (entered = r));
   const s = stub();
   const v = s.r.validate;
-  s.r.validate = async (q, n) => { await gate; return v(q, n); };
+  s.r.validate = async (q, n) => { entered(); await gate; return v(q, n); };
   await run({}, s, async (u) => {
     const p1 = post(u, body());
-    await new Promise((r) => setTimeout(r, 50));
+    await inValidate; // the first request now holds the lock: an event, not a 50 ms guess
     const r2 = await post(u, body({ maxFee: "9000" })); // same nonce, different digest
     assert.equal(r2.status, 409); assert.equal(((await r2.json()) as any).error, ERR.IN_FLIGHT);
     release();

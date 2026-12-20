@@ -180,11 +180,10 @@ test("blockNumber fails, then recovers in the start/stop loop: the challenge is 
     if (n++ < 3) throw new Error("fetch failed");
     return bn();
   };
-  const w = new ChallengeWatcher(c, { ...cfg(c, { lookbackBlocks: 10n }), sleep: () => new Promise((r) => setTimeout(r, 1)) });
+  const w = new ChallengeWatcher(c, { ...cfg(c, { lookbackBlocks: 10n }), sleep: () => new Promise<void>((r) => setImmediate(r)) });
   w.start();
-  for (let i = 0; i < 400 && w.outcomes.size === 0; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal((await w.waitForOutcome(ChallengeWatcher.key(x)))[1], "rebutted");
   await w.stop();
-  assert.equal(w.outcomes.get(ChallengeWatcher.key(x)), "rebutted");
   sentOnce(c, [x.digest]);
 });
 
