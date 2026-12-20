@@ -106,8 +106,10 @@ contract C181RevertingSink is IStealthSink {
 ///   4. check_delegateRejectsEth       any ETH sent to the delegate (empty calldata or pull calldata) reverts, so a
 ///                                     stealth account delegated to it cannot be left holding ETH by a plain send
 ///   5. check_forwarderRejectsEth      same for the forwarder
-///   6. check_tankEthFullyWithdrawable after any deposits and a settle, the tank ETH balance equals credits plus
-///                                     relayer claims exactly, and after both refunds and the claim it is zero
+///   6. check_tankEthFullyWithdrawable after any deposits and a settle that matches the model (settles with exactly
+///                                     the model charge when the deposit covers it, NoCredits otherwise), the tank
+///                                     ETH balance equals credits plus relayer claims exactly, and after both refunds
+///                                     and the claim it is zero
 ///
 /// Halmos notes (0.3.3): tx.gasprice is symbolic and vm.txGasPrice is not supported, so the fee cap check reads
 /// tx.gasprice and bounds it with vm.assume. The contracts never read block.basefee; the 2 gwei policy lives only in the
@@ -285,7 +287,7 @@ contract GasCapSinkDelegateSymbolic is Test {
         vm.txGasPrice(3 gwei);
         _depositBoth(1 ether, 0.5 ether);
         bytes32 d = keccak256("drain");
-        _settleAndDrain(1 ether, 0.5 ether, 50_000, _realVoucher(INTEGRATOR, 1 ether, 10 gwei, d), d);
+        _settleAndDrain(1 ether, 0.5 ether, 50_000, 1 ether, _realVoucher(INTEGRATOR, 1 ether, 10 gwei, d), d);
         assertEq(tank.owedEth(RELAYER), 0);
         assertEq(RELAYER.balance, (50_000 + SPONSOR_OVERHEAD_GAS) * 3 gwei);
     }
@@ -445,7 +447,7 @@ contract GasCapSinkDelegateSymbolic is Test {
     {
         vm.assume(tx.gasprice <= type(uint40).max);
         _depositBoth(depA, depB);
-        _settleAndDrain(depA, depB, gasUsed, _voucher(INTEGRATOR, maxCharge, type(uint40).max, d), d);
+        _settleAndDrain(depA, depB, gasUsed, maxCharge, _voucher(INTEGRATOR, maxCharge, type(uint40).max, d), d);
     }
 
     function _depositBoth(uint256 depA, uint256 depB) internal {
@@ -458,10 +460,23 @@ contract GasCapSinkDelegateSymbolic is Test {
         tank.depositEth{value: depB}(INTEGRATOR_B);
     }
 
-    function _settleAndDrain(uint256 depA, uint256 depB, uint256 gasUsed, Sponsor memory sp, bytes32 d) internal {
-        // Success or NoCredits: either way the books must balance afterwards.
-        (bool settled,) = address(tank).call(abi.encodeCall(GasTank.settle, (sp, d, RELAYER, gasUsed)));
-        settled;
+    function _settleAndDrain(
+        uint256 depA,
+        uint256 depB,
+        uint256 gasUsed,
+        uint256 maxCharge,
+        Sponsor memory sp,
+        bytes32 d
+    ) internal {
+        // The voucher cap (uint40 max) is never below the gas price here, so the model is the charge
+        // min((gas + overhead) * gasprice, maxCharge): settle succeeds exactly when the deposit covers it and moves
+        // exactly that much, and any other outcome (BadVoucher, OnlyForwarder, a wrong charge) fails the check.
+        uint256 gp = tx.gasprice;
+        (bool wantOk, uint256 want) = _modelSettle(depA, gasUsed, gp, gp, maxCharge);
+        (bool settled, bytes memory ret) = address(tank).call(abi.encodeCall(GasTank.settle, (sp, d, RELAYER, gasUsed)));
+        assert(settled == wantOk);
+        if (settled) assert(tank.owedEth(RELAYER) == want);
+        else assert(_selector(ret) == GasTank.NoCredits.selector && tank.owedEth(RELAYER) == 0);
 
         uint256 owed = tank.owedEth(RELAYER);
         assert(address(tank).balance == _ethCredits(INTEGRATOR) + _ethCredits(INTEGRATOR_B) + owed);

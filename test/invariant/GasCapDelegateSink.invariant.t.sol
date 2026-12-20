@@ -70,7 +70,8 @@ contract GasCapDelegateSinkHandler is Test {
     uint256 public capViolations; // accepted at gasprice > basefee + 2 gwei, or rejected with the wrong error
     uint256 public chargeViolations; // charge outside min((metered + overhead) * gasprice, maxCharge) for the
     // independently observed metered window, above the cap ceiling, or not the formula
-    uint256 public creditViolations; // NoCredits although the integrator could afford the largest possible charge
+    uint256 public creditViolations; // NoCredits although the credits covered this sweep's exact charge (measured by
+    // replay), or the replayed boundary (credits == charge settles, charge - 1 is NoCredits) broke
     uint256 public bindingViolations; // substitution not refused with SinkMismatch, or a rogue moved funds
     uint256 public stateOnRevertViolations; // something moved on a reverted sweep
     uint256 public ethAcceptViolations; // forwarder, delegate or a delegated stealth accepted ETH
@@ -85,6 +86,9 @@ contract GasCapDelegateSinkHandler is Test {
     uint256 public atCapExact;
     uint256 public noCreditRejects;
     uint256 public affordableBelowMax; // settled with credits below maxCharge but above the actual charge
+    uint256 public boundaryChecks; // NoCredits sweeps whose exact charge boundary was replayed
+    uint256 public lastReplayCharge;
+    uint256 public strayPullsFunded; // stray pulls against a stealth that still held tokens
 
     // last sweep, for the concrete regression tests
     uint256 public lastGp;
@@ -296,17 +300,14 @@ contract GasCapDelegateSinkHandler is Test {
         }
         if (!ok) {
             if (sel == GasTank.NoCredits.selector) {
-                // Only a short tank may refuse a sweep at or under the cap: the credits must be below the actual
-                // charge. The metered span is at most what the call spent, so the actual charge is at most
-                // min((spent + calldata * 16 + overhead) * gasprice, maxCharge); credits at or above that could
-                // pay any charge this sweep can produce, and NoCredits is then wrong.
+                // Only a short tank may refuse a sweep at or under the cap. The oracle is the exact charge this very
+                // call produces once it can pay: replay the same calldata on a state snapshot with the credits topped
+                // up (the forwarder meters before it touches the tank, so the credits cannot change the metered gas)
+                // and read the charge. NoCredits is right only if credits0 is below it. Then check the boundary
+                // itself on two more replays: credits equal to the charge settle and leave zero, one wei less is
+                // NoCredits.
                 noCreditRejects++;
-                uint256 most = (spent + data.length * 16 + overhead) * s.gp;
-                if (most > s.maxCharge) most = s.maxCharge;
-                if (credits0 >= most) {
-                    creditViolations++;
-                    lastUnexpected = abi.encode(credits0, most, s.gp, s.maxCharge);
-                }
+                _checkNoCredits(data, s.who, credits0, s.maxCharge);
             } else if (sel == GasTank.GasPriceAboveCap.selector) {
                 capViolations++;
                 lastUnexpected = abi.encode(ok, ret, s.gp, s.cap, s.mode);
@@ -360,6 +361,52 @@ contract GasCapDelegateSinkHandler is Test {
         }
         if (ep.depositor(s.pre) != w.recipient) bindingViolations++;
         sweptTotal += s.amount;
+    }
+
+    /// @dev Replays the reverted NoCredits sweep `data` with the integrator's ETH credits set to `credits` on a state
+    ///      snapshot that is rolled back right after. Returns whether it settled, the revert selector and the charge
+    ///      moved to the relayer.
+    function _replayWithCredits(bytes memory data, uint256 who, uint256 credits)
+        internal
+        returns (bool ok, bytes4 sel, uint256 charge, uint256 left)
+    {
+        uint256 snap = vm.snapshotState();
+        vm.store(address(tank), keccak256(abi.encode(integrators[who], uint256(1))), bytes32(credits));
+        uint256 owed0 = tank.owedEth(relayer);
+        vm.prank(relayer);
+        bytes memory ret;
+        (ok, ret) = address(fwd).call(data);
+        sel = _sel(ret);
+        charge = tank.owedEth(relayer) - owed0;
+        left = ethCredits(who);
+        vm.revertToState(snap);
+    }
+
+    function _checkNoCredits(bytes memory data, uint256 who, uint256 credits0, uint256 maxCharge) internal {
+        // Credits that cover maxCharge cover any charge, so this replay must settle.
+        (bool ok, bytes4 sel, uint256 charge,) = _replayWithCredits(data, who, credits0 + maxCharge);
+        if (!ok || charge == 0 || charge > maxCharge) {
+            unexpectedReverts++;
+            lastUnexpected = abi.encode("replay", ok, sel, charge, maxCharge);
+            return;
+        }
+        lastReplayCharge = charge;
+        if (credits0 >= charge) {
+            creditViolations++;
+            lastUnexpected = abi.encode(credits0, charge, maxCharge);
+        }
+        uint256 left;
+        (ok, sel, charge, left) = _replayWithCredits(data, who, lastReplayCharge);
+        if (!ok || charge != lastReplayCharge || left != 0) {
+            creditViolations++;
+            lastUnexpected = abi.encode("at charge", ok, sel, charge, lastReplayCharge, left);
+        }
+        (ok, sel, charge,) = _replayWithCredits(data, who, lastReplayCharge - 1);
+        if (ok || sel != GasTank.NoCredits.selector) {
+            creditViolations++;
+            lastUnexpected = abi.encode("charge - 1", ok, sel, lastReplayCharge);
+        }
+        boundaryChecks++;
     }
 
     /// @notice Bounds on a correct charge for a sweep that spent `spent` gas at the relayer, given the measured
@@ -440,7 +487,9 @@ contract GasCapDelegateSinkHandler is Test {
         if (ok) ethAcceptViolations++;
     }
 
-    /// @dev Anyone but the forwarder calling pull() on a delegated stealth with a balance must be refused.
+    /// @dev Anyone but the forwarder calling pull() on a delegated stealth must be refused with OnlyForwarder, and
+    ///      the stealth balance must not move. On a funded stealth the pull asks for the whole balance, so only the
+    ///      authorization check can stop it.
     ///      Callers come from a fixed set of real actors: pranking as an arbitrary address under isolate mode bumps
     ///      its nonce, and if that address is a not yet deployed clone the later CREATE2 collides (a harness artifact,
     ///      no key exists for a CREATE2 address).
@@ -451,8 +500,12 @@ contract GasCapDelegateSinkHandler is Test {
         address caller = callers[who % 5];
         uint256 bal = eph.balanceOf(st);
         vm.prank(caller);
-        (bool ok,) = st.call(abi.encodeCall(StealthDelegate.pull, (address(eph), to, bal == 0 ? 1 : bal)));
-        if (ok) strayPullViolations++;
+        (bool ok, bytes memory ret) =
+            st.call(abi.encodeCall(StealthDelegate.pull, (address(eph), to, bal == 0 ? 1 : bal)));
+        if (ok || _sel(ret) != StealthDelegate.OnlyForwarder.selector || eph.balanceOf(st) != bal) {
+            strayPullViolations++;
+        }
+        if (bal != 0) strayPullsFunded++;
     }
 
     function warp(uint256 secs) external {
@@ -479,8 +532,9 @@ contract GasCapDelegateSinkHandler is Test {
 ///      GasPriceAboveCap, and every charge is min((metered + overhead) * gasprice, maxCharge) with the metered span
 ///      bounded from both sides by what the relayer spent minus an independently measured settle cost, so a zero or
 ///      short metering fails and no charge exceeds (gas + overhead) * (basefee + 2 gwei). NoCredits is accepted only
-///      when the credits are below the largest charge the sweep could produce, and sweeps with credits between the
-///      actual charge and maxCharge must settle
+///      when the credits are below the exact charge of that same call, measured by replaying it with the credits
+///      topped up, and every NoCredits sweep also replays its boundary: credits equal to the charge settle to zero,
+///      one wei less is NoCredits
 ///   2. IStealthSink binding: padded params, another honest sink and a rogue sink that names another address are all
 ///      refused with SinkMismatch and move nothing; a rogue sink that names the signed clone cannot take the funds,
 ///      which reach the entrypoint under the signed precommitment and from the signed clone only
@@ -648,6 +702,9 @@ contract GasCapDelegateSinkInvariant is Base {
         h.sweep(2e18, 1 gwei, 7, 0.01 ether, 1, 0);
         assertEq(h.noCreditRejects(), 1);
         assertEq(h.okSweeps(), 3);
+        // the exact charge of that call was replayed: above the 1 wei of credits, and its boundary held
+        assertEq(h.boundaryChecks(), 1);
+        assertGt(h.lastReplayCharge(), 1);
         assertEq(h.creditViolations(), 0);
         assertEq(h.unexpectedReverts(), 0);
 
@@ -655,8 +712,17 @@ contract GasCapDelegateSinkInvariant is Base {
         h.pokeEth(0, 1);
         h.pokeEth(1, 1);
         h.pokeEth(2, 1);
-        h.strayPull(0, 4, address(0xBAD));
-        h.strayPull(0, 3, address(0xBAD));
+        // stealth 1 was the padded substitution: its sweep was refused, so it still holds its tokens and a stray
+        // pull asks for all of them; only OnlyForwarder can stop it
+        uint256 bal1 = eph.balanceOf(h.stealths(1));
+        assertEq(bal1, 1_000e18 + 1);
+        h.strayPull(1, 4, address(0xBAD));
+        h.strayPull(1, 3, address(0xBAD));
+        h.strayPull(1, 0, address(0xBAD));
+        assertEq(h.strayPullsFunded(), 3);
+        assertEq(h.strayPullViolations(), 0);
+        assertEq(eph.balanceOf(h.stealths(1)), bal1);
+        assertEq(eph.balanceOf(address(0xBAD)), 0);
         h.claim();
         h.warp(1 hours);
         invariant_gasCapHeld();
@@ -682,10 +748,31 @@ contract GasCapDelegateSinkInvariant is Base {
         assertLe(charge, hi);
         uint256 calldataCharge = h.lastDataLen() * 16 * gp;
         assertGt(calldataCharge, 20_000 * gp);
-        assertLt(uint256(0), lo, "zero metering");
+        // gasUsed = 0 still pays the overhead, so that is the charge a forwarder that meters nothing produces
+        uint256 zeroMetered = params.get(RelayerParams.Param.SPONSOR_OVERHEAD_GAS) * gp;
+        if (zeroMetered > h.lastMaxCharge()) zeroMetered = h.lastMaxCharge();
+        assertLt(zeroMetered, lo, "zero metering");
         assertLt(charge - calldataCharge, lo, "calldata term dropped");
         assertGt(charge + calldataCharge, hi, "calldata term counted twice");
         assertLt(charge - 20_000 * gp, lo, "metered span short by 20k gas");
         assertEq(h.chargeViolations(), 0);
+    }
+
+    /// @dev Regression for the NoCredits oracle: credits a few wei below and at the exact charge. The handler replays
+    ///      every NoCredits sweep at credits == charge (must settle to zero) and charge - 1 (must be NoCredits), so a
+    ///      tank that refused an affordable sweep, or charged a different amount on the replay, fails here.
+    function test_noCreditsBoundaryIsExactCharge() public {
+        for (uint256 k = 0; k < 4; k++) {
+            h.lowCredits(0, 1 + k * 1e9);
+            h.sweep(2e18 + k, 1 gwei, 7, 0.01 ether, 0, 0);
+        }
+        assertEq(h.noCreditRejects(), 4);
+        assertEq(h.boundaryChecks(), 4);
+        assertEq(h.okSweeps(), 0);
+        assertGt(h.lastReplayCharge(), 3e9 + 1);
+        assertLt(h.lastReplayCharge(), 0.01 ether);
+        assertEq(h.creditViolations(), 0);
+        assertEq(h.unexpectedReverts(), 0);
+        assertEq(h.stateOnRevertViolations(), 0);
     }
 }
