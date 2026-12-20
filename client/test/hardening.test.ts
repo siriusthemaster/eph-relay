@@ -146,7 +146,8 @@ test("in-flight lock: two concurrent requests for one (stealth, nonce) never bot
     const p1 = post(u, body());
     try {
       await within(inValidate, 5_000, "the first request to enter validate"); // it now holds the lock: an event, not a 50 ms guess
-      const r2 = await post(u, body({ maxFee: "9000" })); // same nonce, different digest
+      // Bounded: if the lock regressed, this request would also park in validate and only the finally below frees it.
+      const r2 = await within(post(u, body({ maxFee: "9000" })), 5_000, "the second request"); // same nonce, different digest
       assert.equal(r2.status, 409); assert.equal(((await r2.json()) as any).error, ERR.IN_FLIGHT);
     } finally {
       release(); // never leave the first request parked, even when an assertion above failed

@@ -54,6 +54,9 @@ export interface ChainOps {
   onBlock?(cb: (blockNumber: bigint) => void): () => void;
 }
 
+/** Outcome observer. May be async: a thrown error or a rejected promise is logged and never reaches the watcher. */
+export type OutcomeListener = (key: string, outcome: Outcome) => void | Promise<void>;
+
 export type WatcherLog = (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
 
 export type WatcherConfig = {
@@ -148,7 +151,7 @@ export class ChallengeWatcher {
   private blockSeq = 0;
   /** Pending waits: `block` ones end on the next block event; every one ends on stop(). */
   private readonly waiters = new Set<{ block: boolean; fin: () => void }>();
-  private readonly outcomeListeners = new Set<(key: string, outcome: Outcome) => void>();
+  private readonly outcomeListeners = new Set<OutcomeListener>();
 
   constructor(readonly ops: ChainOps, cfg: Partial<WatcherConfig> = {}) {
     this.cfg = { ...DEFAULT_WATCHER_CONFIG, ...cfg };
@@ -196,19 +199,26 @@ export class ChallengeWatcher {
     return this.outcomes;
   }
 
-  /** Call every outcome listener. A throwing listener is logged and skipped: it never fails the job or starves the rest. */
+  /**
+   * Call every outcome listener. A throwing listener is logged and skipped: it never fails the job or starves the rest.
+   * An async listener's rejected promise is caught and logged the same way, so it never becomes an unhandled rejection.
+   */
   private emitOutcome(k: string, o: Outcome): void {
+    const failed = (e: unknown) => this.cfg.log("error", "outcome listener threw", { key: k, error: short(e) });
     for (const l of [...this.outcomeListeners]) {
       try {
-        l(k, o);
+        const r: unknown = l(k, o);
+        if (r !== null && typeof r === "object" && typeof (r as PromiseLike<unknown>).then === "function") {
+          (r as PromiseLike<unknown>).then(undefined, failed);
+        }
       } catch (e) {
-        this.cfg.log("error", "outcome listener threw", { key: k, error: short(e) });
+        failed(e);
       }
     }
   }
 
-  /** Subscribe to closed challenges. Returns an unsubscribe function. */
-  onOutcome(listener: (key: string, outcome: Outcome) => void): () => void {
+  /** Subscribe to closed challenges. Sync or async listeners; failures are logged, never propagated. Returns an unsubscribe function. */
+  onOutcome(listener: OutcomeListener): () => void {
     this.outcomeListeners.add(listener);
     return () => void this.outcomeListeners.delete(listener);
   }
@@ -266,7 +276,13 @@ export class ChallengeWatcher {
   start(): void {
     if (this.loop) return;
     this.stopped = false;
-    this.unsubscribe = this.ops.onBlock?.(() => this.notifyBlock());
+    try {
+      this.unsubscribe = this.ops.onBlock?.(() => this.notifyBlock());
+    } catch (e) {
+      // The subscription is an optimisation: without it the loop still runs on pollMs.
+      this.unsubscribe = undefined;
+      this.cfg.log("warn", "block subscription failed, polling every pollMs", { error: short(e) });
+    }
     this.loop = (async () => {
       let fails = 0;
       while (!this.stopped) {
@@ -286,8 +302,14 @@ export class ChallengeWatcher {
 
   async stop(): Promise<void> {
     this.stopped = true;
-    this.unsubscribe?.();
+    const unsubscribe = this.unsubscribe;
     this.unsubscribe = undefined;
+    try {
+      unsubscribe?.();
+    } catch (e) {
+      // Shutdown still wakes waiters, cancels timers and awaits every job below.
+      this.cfg.log("warn", "block unsubscribe failed", { error: short(e) });
+    }
     for (const w of [...this.waiters]) w.fin(); // wake the loop and every waiting handler, and cancel their timers
     await this.loop;
     this.loop = undefined;

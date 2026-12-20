@@ -46,3 +46,30 @@ test("startAnvil: parses an IPv6 \"Listening on\" line and stop() ends the child
     assert.notEqual(a.proc.exitCode === null && a.proc.signalCode === null, true);
   } finally { s.done(); }
 });
+
+test("startAnvil: a stalled child that ignores SIGTERM is SIGKILLed after killMs, and the launcher rejects only once it is gone", DEADLINE, async () => {
+  // SIG_IGN survives exec, so the sleep itself ignores SIGTERM.
+  const s = script(`trap '' TERM; echo $$ > "$(dirname "$0")/pid"; exec sleep 30`);
+  try {
+    const t0 = Date.now();
+    await assert.rejects(startAnvil(s.bin, [], 300, 300), /no "Listening on" line within 300 ms/);
+    assert.ok(Date.now() - t0 < 5_000);
+    const pid = Number(readFileSync(join(dirname(s.bin), "pid"), "utf8"));
+    assert.equal(alive(pid), false, "the TERM-ignoring child was killed before the launcher rejected");
+  } finally { s.done(); }
+});
+
+test("startAnvil: stop() on a started child that ignores SIGTERM escalates to SIGKILL", DEADLINE, async () => {
+  const s = script("trap '' TERM; echo 'Listening on 127.0.0.1:48546'; exec sleep 30");
+  try {
+    const a = await startAnvil(s.bin, [], 10_000, 300);
+    const t0 = Date.now();
+    await a.stop();
+    assert.ok(Date.now() - t0 < 5_000);
+    assert.equal(a.proc.signalCode, "SIGKILL");
+  } finally { s.done(); }
+});
+
+test("startAnvil: a missing binary rejects without hanging", DEADLINE, async () => {
+  await assert.rejects(startAnvil("/nonexistent/anvil-c186", [], 10_000), /anvil did not start: .*ENOENT/);
+});

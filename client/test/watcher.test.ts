@@ -238,6 +238,57 @@ test("a throwing outcome listener is logged and isolated: the job, drain(), othe
   assert.ok(logs.includes("outcome listener threw"));
 });
 
+test("an async outcome listener that rejects is logged and isolated: no unhandled rejection, other listeners still run", DEADLINE, async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => void unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const f = fake({ logs: [ev(28, 99n)] });
+    const logs: string[] = [];
+    let logged!: () => void;
+    const loggedP = new Promise<void>((r) => (logged = r));
+    const w = new ChallengeWatcher(f, { ...cfg(f), log: (_l, msg) => { logs.push(msg); if (msg === "outcome listener threw") logged(); } });
+    w.onOutcome(async () => { throw new Error("async observer bug"); });
+    const seen: string[] = [];
+    w.onOutcome((_k, o) => void seen.push(o));
+    await w.scanOnce();
+    const outcomes = await within(w.drain(), 5_000, "drain()");
+    assert.equal([...outcomes.values()][0], "rebutted");
+    assert.deepEqual(seen, ["rebutted"]);
+    await within(loggedP, 5_000, "the async listener failure to be logged");
+    await new Promise<void>((r) => setImmediate(r)); // give an escaped rejection the chance to be reported
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("onBlock that throws on subscribe: start() logs it and falls back to pollMs, the challenge is still answered", DEADLINE, async () => {
+  const f = fake({ logs: [ev(29, 99n)] });
+  f.onBlock = () => { throw new Error("ws refused"); };
+  const logs: string[] = [];
+  const w = new ChallengeWatcher(f, { ...cfg(f), log: (_l, msg) => void logs.push(msg), sleep: () => new Promise<void>((r) => setImmediate(r)) });
+  assert.doesNotThrow(() => w.start());
+  try {
+    assert.equal((await within(w.waitForOutcome(), 5_000, "the outcome via polling"))[1], "rebutted");
+  } finally {
+    await within(w.stop(), 5_000, "stop()");
+  }
+  assert.ok(logs.includes("block subscription failed, polling every pollMs"));
+});
+
+test("unsubscribe that throws: stop() still wakes waiters, cancels timers and resolves", DEADLINE, async () => {
+  const f = fake({ logs: [] });
+  f.onBlock = () => () => { throw new Error("socket already closed"); };
+  const logs: string[] = [];
+  // Poll timer never resolves on its own: only stop()'s wake-up can end the loop.
+  const w = new ChallengeWatcher(f, { ...cfg(f), log: (_l, msg) => void logs.push(msg), sleep: () => new Promise<void>(() => {}) });
+  w.start();
+  for (let i = 0; i < 20; i++) await new Promise<void>((r) => setImmediate(r));
+  await within(w.stop(), 5_000, "stop() despite a throwing unsubscribe");
+  assert.ok(logs.includes("block unsubscribe failed"));
+});
+
 test("event-driven: a block that lands while getLogs is in flight is not lost (rescan with no poll timer)", DEADLINE, async () => {
   let head = 100n;
   const logs = [ev(25, 99n)];
