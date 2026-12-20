@@ -27,6 +27,11 @@ contract SinkPaddingEchidnaInvariant is Test {
         assertTrue(h.echidna_rogue_never_paid());
     }
 
+    function invariant_noUnexpectedSettleRevert() public view {
+        assertFalse(h.unexpectedRevert(), "a settle reverted for a reason other than precommitment reuse");
+        assertFalse(h.badSettleEffect(), "a funded signed settle did not move the whole clone balance into its note");
+    }
+
     function invariant_poolOnlySigned() public view {
         assertTrue(h.echidna_pool_only_signed());
     }

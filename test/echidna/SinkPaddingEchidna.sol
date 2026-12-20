@@ -25,6 +25,11 @@ import {RogueSink} from "../mocks/RogueSink.sol";
 ///   echidna_rogue_never_paid   the rogue sink never received or moved a token
 ///   echidna_pool_only_signed   the pool only ever recorded deposits under the four signed precommitments, made by
 ///                              their signed clones
+///   echidna_no_unexpected_revert  every settle either succeeded or failed for the one expected reason: a funded
+///                              signed clone whose precommitment the pool already used (PrecommitmentAlreadyUsed).
+///                              A first-time funded settle, a settle of an empty clone and every padded settle must
+///                              succeed, so the properties above cannot pass just because settles silently reverted.
+///                              A successful funded signed settle must also empty the clone into the signed note.
 contract SinkPaddingEchidna {
     address internal constant REC = address(0xC178);
     uint256 internal constant N = 4;
@@ -37,6 +42,10 @@ contract SinkPaddingEchidna {
     mapping(uint256 => uint256) public funded;
     bool public paddingCollision;
     bool public foreignDeposit;
+    bool public unexpectedRevert;
+    bool public badSettleEffect;
+    uint256 public signedSettlesOk;
+    uint256 public expectedReuseReverts;
 
     constructor() {
         ep = new MockPPEntrypoint();
@@ -77,9 +86,32 @@ contract SinkPaddingEchidna {
         uint256 pre = _pre(seed);
         address clone = sink.sinkAddress(_params(pre));
         uint256 had = token.balanceOf(clone);
+        bool used = ep.depositor(pre) != address(0);
+        uint256 noteBefore = ep.notes(pre, address(token));
         try sink.settle(_params(pre), _tokens()) {
-            if (had != 0 && ep.depositor(pre) != clone) foreignDeposit = true;
-        } catch {}
+            if (had != 0) {
+                if (ep.depositor(pre) != clone) foreignDeposit = true;
+                if (used) badSettleEffect = true; // reuse must not succeed
+                if (token.balanceOf(clone) != 0 || ep.notes(pre, address(token)) != noteBefore + had) {
+                    badSettleEffect = true;
+                }
+                ++signedSettlesOk;
+            }
+        } catch (bytes memory reason) {
+            // The only acceptable failure: funds at a clone whose precommitment the pool has already used.
+            if (had != 0 && used && _selector(reason) == MockPPEntrypoint.PrecommitmentAlreadyUsed.selector) {
+                ++expectedReuseReverts;
+            } else {
+                unexpectedRevert = true;
+            }
+        }
+    }
+
+    function _selector(bytes memory reason) internal pure returns (bytes4 sel) {
+        if (reason.length < 4) return bytes4(0);
+        assembly {
+            sel := mload(add(reason, 32))
+        }
     }
 
     function settlePadded(uint256 seed, uint8 k) external {
@@ -88,7 +120,11 @@ contract SinkPaddingEchidna {
         for (uint256 i = 1; i <= N; ++i) {
             if (sink.sinkAddress(padded) == sink.sinkAddress(_params(i))) paddingCollision = true;
         }
-        try sink.settle(padded, _tokens()) {} catch {}
+        // Padded clones are never funded, so settling one deploys an empty clone and flushes nothing. It must not
+        // revert; a revert here would hide a broken settle path behind the conservation property.
+        try sink.settle(padded, _tokens()) {} catch {
+            unexpectedRevert = true;
+        }
     }
 
     function rogueAim(uint256 seed, address arbitrary, bool atClone) external {
@@ -116,6 +152,10 @@ contract SinkPaddingEchidna {
 
     function echidna_rogue_never_paid() public view returns (bool) {
         return token.balanceOf(address(rogue)) == 0 && !rogue.stealOk();
+    }
+
+    function echidna_no_unexpected_revert() public view returns (bool) {
+        return !unexpectedRevert && !badSettleEffect;
     }
 
     function echidna_pool_only_signed() public view returns (bool) {

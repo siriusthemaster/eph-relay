@@ -2,6 +2,7 @@
 pragma solidity 0.8.28;
 
 import {Base} from "./Base.t.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {StealthForwarder, Sponsor} from "../src/StealthForwarder.sol";
 import {GasTank} from "../src/GasTank.sol";
 import {RelayerParams} from "../src/RelayerParams.sol";
@@ -284,8 +285,36 @@ contract SinkSubstitutionGasCapTest is Base {
         assertEq(tank.owedEth(relayer), (100_000 + overhead) * 32 gwei);
     }
 
+    /// @dev Upper bound on what the forwarder can meter for one call, established outside the forwarder: the gas the
+    ///      whole external call consumed as seen by the caller, plus calldata priced at 16 gas per byte. The forwarder
+    ///      measures from its first opcode to just before it calls the tank, which is strictly inside that window.
+    function _callBound(uint256 outerGas, bytes memory callData) internal pure returns (uint256) {
+        return outerGas + callData.length * 16;
+    }
+
+    /// @dev Reads the single GasTank.Charged event of the last call and returns (credits, paid).
+    function _charged(bytes32 digest) internal view returns (uint256 credits, uint256 paid) {
+        bytes32 topic = keccak256("Charged(address,address,bytes32,uint8,uint256,uint256)");
+        uint256 n;
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter != address(tank) || logs[i].topics[0] != topic) continue;
+            assertEq(logs[i].topics[1], bytes32(uint256(uint160(integrator))), "Charged.integrator");
+            assertEq(logs[i].topics[2], bytes32(uint256(uint160(relayer))), "Charged.relayer");
+            assertEq(logs[i].topics[3], digest, "Charged.withdrawal");
+            (, credits, paid) = abi.decode(logs[i].data, (uint8, uint256, uint256));
+            ++n;
+        }
+        assertEq(n, 1, "exactly one Charged event");
+    }
+
     /// @dev End to end through withdrawToSink: a sponsored sink withdrawal priced above basefee + 2 gwei reverts as a
-    ///      whole (no pool deposit, no stealth debit), and at exactly the cap it runs and is charged at most the cap.
+    ///      whole (no pool deposit, no stealth debit, no charge), and at exactly the cap it runs and is charged
+    ///      (meteredGas + overhead) * cap, where meteredGas is bounded above by the gas the caller saw the call use plus
+    ///      calldata at 16 gas per byte. The charge never exceeds the signed maxChargeWei, and the integrator is debited
+    ///      exactly what the relayer is credited.
+    ///      Kills: metering the full tx gas twice or adding a constant (upper bound), charging at a price other than
+    ///      tx.gasprice (whole multiple of cap), dropping the maxChargeWei clamp, and debit/credit mismatches.
     function test_gasCap_endToEndWithdrawToSink() public {
         _fundTank();
         vm.signAndAttachDelegation(address(delegate), stealthPk);
@@ -294,7 +323,10 @@ contract SinkSubstitutionGasCapTest is Base {
         StealthForwarder.Withdrawal memory w = _w(address(plain), 1_000e6, 0);
         w.recipient = sink.sinkAddress(_params(PRE));
         bytes memory sig = _signW(w);
-        Sponsor memory sp = _voucher(fwd.hashWithdrawal(w), cap, 0.05 ether);
+        bytes32 digest = fwd.hashWithdrawal(w);
+        uint256 maxCharge = 0.05 ether;
+        Sponsor memory sp = _voucher(digest, cap, maxCharge);
+        (uint256 credStart,,,,) = tank.accounts(integrator);
 
         vm.txGasPrice(cap + 1);
         vm.prank(relayer);
@@ -302,13 +334,59 @@ contract SinkSubstitutionGasCapTest is Base {
         fwd.withdrawToSink(w, sig, _delegatePull(), 0, sp, sink, _params(PRE));
         assertEq(plain.balanceOf(stealth), 1_000e6);
         assertEq(ep.notes(PRE, address(plain)), 0);
+        assertEq(tank.owedEth(relayer), 0);
+        (uint256 credMid,,,,) = tank.accounts(integrator);
+        assertEq(credMid, credStart, "no debit on a rejected call");
+
+        bytes memory callData =
+            abi.encodeCall(StealthForwarder.withdrawToSink, (w, sig, _delegatePull(), 0, sp, sink, _params(PRE)));
+        vm.txGasPrice(cap);
+        vm.recordLogs();
+        vm.prank(relayer);
+        uint256 g0 = gasleft();
+        fwd.withdrawToSink(w, sig, _delegatePull(), 0, sp, sink, _params(PRE));
+        uint256 outerGas = g0 - gasleft();
+        assertEq(ep.notes(PRE, address(plain)), 1_000e6);
+
+        (uint256 credits, uint256 paid) = _charged(digest);
+        uint256 owed = tank.owedEth(relayer);
+        uint256 overhead = params.get(RelayerParams.Param.SPONSOR_OVERHEAD_GAS);
+        assertEq(owed, credits, "relayer credited the event's credits");
+        assertEq(paid, credits, "ETH pay-in pays credits one to one");
+        assertEq(owed % cap, 0, "charge is a whole number of gas units at the capped price");
+        uint256 meteredGas = owed / cap - overhead;
+        assertGt(meteredGas, callData.length * 16, "metered gas covers calldata and some execution");
+        assertLe(meteredGas, _callBound(outerGas, callData), "metered gas within what the caller saw plus calldata");
+        assertLe(owed, (_callBound(outerGas, callData) + overhead) * cap, "never above gas * (basefee + 2 gwei)");
+        assertLe(owed, maxCharge, "never above the signed maxChargeWei");
+        (uint256 credEnd,,,,) = tank.accounts(integrator);
+        assertEq(credStart - credEnd, owed, "integrator debit equals relayer credit");
+    }
+
+    /// @dev Same path with a maxChargeWei below the metered cost: the charge is clamped to exactly maxChargeWei.
+    ///      Kills: removing or inverting the maxChargeWei clamp in GasTank.settle.
+    function test_gasCap_endToEndClampedToMaxCharge() public {
+        _fundTank();
+        vm.signAndAttachDelegation(address(delegate), stealthPk);
+        vm.fee(20 gwei);
+        uint256 cap = block.basefee + TIP_CAP;
+        StealthForwarder.Withdrawal memory w = _w(address(plain), 1_000e6, 0);
+        w.recipient = sink.sinkAddress(_params(PRE));
+        bytes memory sig = _signW(w);
+        bytes32 digest = fwd.hashWithdrawal(w);
+        uint256 overhead = params.get(RelayerParams.Param.SPONSOR_OVERHEAD_GAS);
+        uint256 maxCharge = overhead * cap - 1; // below even the overhead alone, so the clamp must apply
+        Sponsor memory sp = _voucher(digest, cap, maxCharge);
+        (uint256 credStart,,,,) = tank.accounts(integrator);
 
         vm.txGasPrice(cap);
+        vm.recordLogs();
         vm.prank(relayer);
         fwd.withdrawToSink(w, sig, _delegatePull(), 0, sp, sink, _params(PRE));
-        assertEq(ep.notes(PRE, address(plain)), 1_000e6);
-        uint256 owed = tank.owedEth(relayer);
-        assertGt(owed, 0);
-        assertEq(owed % cap, 0, "charge is a whole number of gas units at the capped price");
+        (uint256 credits,) = _charged(digest);
+        assertEq(credits, maxCharge);
+        assertEq(tank.owedEth(relayer), maxCharge);
+        (uint256 credEnd,,,,) = tank.accounts(integrator);
+        assertEq(credStart - credEnd, maxCharge);
     }
 }
