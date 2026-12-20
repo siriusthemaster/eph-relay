@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Hex } from "viem";
-import { ChallengeWatcher, revertName, type ChainOps, type ChallengeEvent } from "../src/watcher.js";
+import { ChallengeWatcher, DEFAULT_WATCHER_CONFIG, revertName, type ChainOps, type ChallengeEvent } from "../src/watcher.js";
 import { EMPTY_PULL, Mode, ZERO } from "../src/types.js";
 import { DEADLINE, within } from "./support/deadline.js";
 
@@ -263,6 +263,75 @@ test("an async outcome listener that rejects is logged and isolated: no unhandle
   }
 });
 
+test("listener failures with unprintable values (Object.create(null), hostile getters): logged, isolated, no unhandled rejection", DEADLINE, async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => void unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    assert.throws(() => String(Object.create(null)), TypeError, "precondition: String() of a null-prototype object throws");
+    const hostile = new Proxy({}, { get() { throw new Error("getter trap"); } });
+    const f = fake({ logs: [ev(30, 99n)] });
+    const errors: unknown[] = [];
+    let asyncLogged = 0;
+    let bothAsync!: () => void;
+    const bothAsyncP = new Promise<void>((r) => (bothAsync = r));
+    const w = new ChallengeWatcher(f, {
+      ...cfg(f),
+      log: (_l, msg, data) => {
+        if (msg !== "outcome listener threw") return;
+        errors.push(data?.error);
+        if (++asyncLogged === 4) bothAsync();
+      },
+    });
+    w.onOutcome(() => { throw Object.create(null); });
+    w.onOutcome(() => { throw hostile; });
+    w.onOutcome(() => Promise.reject(Object.create(null)));
+    w.onOutcome(() => Promise.reject(hostile));
+    const seen: string[] = [];
+    w.onOutcome((_k, o) => void seen.push(o));
+    await w.scanOnce();
+    const outcomes = await within(w.drain(), 5_000, "drain()"); // would reject if a sync throw escaped emitOutcome
+    assert.equal([...outcomes.values()][0], "rebutted");
+    assert.deepEqual(seen, ["rebutted"], "the listener after the unprintable throws still ran");
+    await within(bothAsyncP, 5_000, "all four listener failures to be logged");
+    for (const e of errors) assert.equal(typeof e, "string");
+    await new Promise<void>((r) => setImmediate(r));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("a logger that throws while reporting a listener failure does not fail the job or leak a rejection", DEADLINE, async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown) => void unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const f = fake({ logs: [ev(31, 99n)] });
+    let calls = 0;
+    let reached!: () => void;
+    const reachedP = new Promise<void>((r) => (reached = r));
+    const w = new ChallengeWatcher(f, {
+      ...cfg(f),
+      log: (_l, msg) => {
+        if (msg !== "outcome listener threw") return;
+        if (++calls === 2) reached();
+        throw new Error("logger down");
+      },
+    });
+    w.onOutcome(() => { throw new Error("sync bug"); });
+    w.onOutcome(async () => { throw new Error("async bug"); });
+    await w.scanOnce();
+    const outcomes = await within(w.drain(), 5_000, "drain()");
+    assert.equal([...outcomes.values()][0], "rebutted");
+    await within(reachedP, 5_000, "both failures to reach the logger");
+    await new Promise<void>((r) => setImmediate(r));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
 test("onBlock that throws on subscribe: start() logs it and falls back to pollMs, the challenge is still answered", DEADLINE, async () => {
   const f = fake({ logs: [ev(29, 99n)] });
   f.onBlock = () => { throw new Error("ws refused"); };
@@ -352,19 +421,43 @@ test("event-driven: a block that lands while estimateProve is in flight wakes th
 });
 
 test("default sleep: superseded fallback timers are cleared on a block and on stop() (real timer handles)", DEADLINE, async () => {
-  const timeouts = () => process.getActiveResourcesInfo().filter((x) => x === "Timeout").length;
-  const base = timeouts();
-  let emit!: (n: bigint) => void;
-  const f = fake({ logs: [] });
-  f.onBlock = (cb) => { emit = cb; return () => {}; };
-  // Default sleep (real setTimeout), long poll: without cancellation every block would leave one 60 s timer armed.
-  const w = new ChallengeWatcher(f, { log: () => {}, random: () => 0.5, pollMs: 60_000 });
-  w.start();
-  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise<void>((r) => setImmediate(r)); };
-  await settle();
-  assert.equal(timeouts(), base + 1, "one fallback timer while idle");
-  for (let i = 0; i < 5; i++) { emit(BigInt(101 + i)); await settle(); }
-  assert.equal(timeouts(), base + 1, "each block cancels the previous fallback timer");
-  await w.stop();
-  assert.equal(timeouts(), base, "stop() leaves no timer armed");
+  // Isolated accounting: only timers armed with this test's unique poll interval are tracked, so unrelated timers in
+  // the process (other tests, node internals) cannot move the count. A tracked timer is live until it fires or is
+  // cleared. The real setTimeout/clearTimeout still run, so the default sleep is exercised as shipped.
+  const POLL = 60_017;
+  const live = new Set<unknown>();
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  globalThis.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...rest: unknown[]) => {
+    if (ms !== POLL) return realSet(fn, ms, ...rest);
+    const h = realSet((...a: unknown[]) => { live.delete(h); fn(...a); }, ms, ...rest);
+    live.add(h);
+    return h;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((h?: Parameters<typeof clearTimeout>[0]) => { live.delete(h); realClear(h); }) as typeof clearTimeout;
+  let w: ChallengeWatcher | undefined;
+  try {
+    let emit!: (n: bigint) => void;
+    const f = fake({ logs: [] });
+    f.onBlock = (cb) => { emit = cb; return () => {}; };
+    // Default sleep (real setTimeout), long poll: without cancellation every block would leave one poll timer armed.
+    w = new ChallengeWatcher(f, { log: () => {}, random: () => 0.5, pollMs: POLL });
+    assert.equal(w.cfg.sleep, DEFAULT_WATCHER_CONFIG.sleep, "the shipped default sleep is under test");
+    w.start();
+    const settle = async () => { for (let i = 0; i < 20; i++) await new Promise<void>((r) => setImmediate(r)); };
+    await settle();
+    assert.equal(live.size, 1, "one fallback timer while idle");
+    for (let i = 0; i < 5; i++) { emit(BigInt(101 + i)); await settle(); }
+    assert.equal(live.size, 1, "each block cancels the previous fallback timer");
+    await within(w.stop(), 5_000, "stop()");
+    w = undefined;
+    assert.equal(live.size, 0, "stop() leaves no timer armed");
+  } finally {
+    // Always stop the watcher, even after a failed assertion, so no loop keeps re-arming timers past this test.
+    try { if (w) await within(w.stop(), 5_000, "stop() in cleanup"); } finally {
+      globalThis.setTimeout = realSet;
+      globalThis.clearTimeout = realClear;
+      for (const h of live) realClear(h as Parameters<typeof clearTimeout>[0]);
+    }
+  }
 });

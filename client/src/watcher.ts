@@ -204,7 +204,13 @@ export class ChallengeWatcher {
    * An async listener's rejected promise is caught and logged the same way, so it never becomes an unhandled rejection.
    */
   private emitOutcome(k: string, o: Outcome): void {
-    const failed = (e: unknown) => this.cfg.log("error", "outcome listener threw", { key: k, error: short(e) });
+    const failed = (e: unknown) => {
+      try {
+        this.cfg.log("error", "outcome listener threw", { key: k, error: short(e) });
+      } catch {
+        // A failing logger must not turn an observer bug into a job failure or an unhandled rejection.
+      }
+    };
     for (const l of [...this.outcomeListeners]) {
       try {
         const r: unknown = l(k, o);
@@ -393,8 +399,20 @@ export class ChallengeWatcher {
   }
 }
 
+/**
+ * Error text for logs. Never throws: a thrown or rejected value can be anything, including an object with no
+ * prototype or a hostile toString, and a log line must never become a second failure.
+ */
 function short(e: unknown): string {
-  return String((e as any)?.shortMessage ?? (e as any)?.message ?? e).slice(0, 200);
+  try {
+    return String((e as any)?.shortMessage ?? (e as any)?.message ?? e).slice(0, 200);
+  } catch {
+    try {
+      return Object.prototype.toString.call(e);
+    } catch {
+      return "unprintable error";
+    }
+  }
 }
 
 const challengedEvent = (REG as readonly any[]).find((x) => x.type === "event" && x.name === "Challenged");
