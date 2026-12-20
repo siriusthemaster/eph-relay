@@ -166,6 +166,7 @@ contract SinkSubstitutionGasCapTest is Base {
         StealthForwarder.Withdrawal memory w = _wToSink(amount, fee);
         RogueSink rogue = new RogueSink();
         rogue.set(w.recipient, address(eph));
+        rogue.setVictim(stealth);
         bytes memory sig = _signW(w);
         StealthForwarder.Pull memory p = _permitPull(w.amount);
         uint256 relayerBefore = eph.balanceOf(relayer);

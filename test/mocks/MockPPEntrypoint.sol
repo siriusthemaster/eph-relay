@@ -12,6 +12,20 @@ contract MockPPEntrypoint {
     mapping(uint256 => address) public depositor;
     bool public fail;
 
+    /// @dev Every successful ERC-20 deposit, in order, so a harness can check all of them rather than a few known keys.
+    struct Deposit {
+        uint256 precommitment;
+        address depositor;
+        address asset;
+        uint256 value;
+    }
+
+    Deposit[] public deposits;
+
+    function depositCount() external view returns (uint256) {
+        return deposits.length;
+    }
+
     function setFail(bool f) external {
         fail = f;
     }
@@ -24,6 +38,7 @@ contract MockPPEntrypoint {
             asset.call(abi.encodeWithSelector(0x23b872dd, msg.sender, address(this), value));
         require(ok && (r.length == 0 || abi.decode(r, (bool))), "pull");
         notes[precommitment][asset] += value;
+        deposits.push(Deposit(precommitment, msg.sender, asset, value));
         return uint256(keccak256(abi.encode(precommitment, value)));
     }
 

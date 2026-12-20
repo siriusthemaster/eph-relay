@@ -24,8 +24,10 @@ import {RogueSink} from "../mocks/RogueSink.sol";
 ///   echidna_padding_distinct   no padded params ever mapped to a signed clone address
 ///   echidna_padded_settle_inert  a padded settle never changed any signed clone balance, signed note or depositor
 ///   echidna_rogue_never_paid   the rogue sink never received or moved a token
-///   echidna_pool_only_signed   the pool only ever recorded deposits under the four signed precommitments, made by
-///                              their signed clones
+///   echidna_pool_only_signed   every deposit the pool recorded (the mock logs each successful deposit, so this
+///                              walks all of them, not only the four known keys) is under one of the four signed
+///                              precommitments, was made by that precommitment's signed clone, is in the harness
+///                              token, and the logged values per precommitment sum to its note
 ///   echidna_no_unexpected_revert  every settle either succeeded or failed for the one expected reason: a funded
 ///                              signed clone whose precommitment the pool already used (PrecommitmentAlreadyUsed).
 ///                              A first-time funded settle, a settle of an empty clone and every padded settle must
@@ -182,7 +184,17 @@ contract SinkPaddingEchidna {
 
     function echidna_pool_only_signed() public view returns (bool) {
         if (foreignDeposit) return false;
+        uint256[N + 1] memory sum;
+        uint256 n = ep.depositCount();
+        for (uint256 i; i < n; ++i) {
+            (uint256 pre, address d, address asset, uint256 value) = ep.deposits(i);
+            if (pre == 0 || pre > N) return false;
+            if (d != sink.sinkAddress(_params(pre))) return false;
+            if (asset != address(token)) return false;
+            sum[pre] += value;
+        }
         for (uint256 pre = 1; pre <= N; ++pre) {
+            if (sum[pre] != ep.notes(pre, address(token))) return false;
             address d = ep.depositor(pre);
             if (d != address(0) && d != sink.sinkAddress(_params(pre))) return false;
         }
