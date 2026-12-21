@@ -225,6 +225,7 @@ contract AuditPrepHandler is Test {
     uint256 public tankMismatch;
     uint256 public creditErrorWrong;
     uint256 public noCreditsNotInert;
+    uint256 public digestMismatch;
     bytes public lastUnexpected;
 
     // coverage counters
@@ -237,7 +238,10 @@ contract AuditPrepHandler is Test {
     uint256 public zeroChargeOk;
     uint256 public noCreditsSeen;
     uint256 public creditRecoveries;
+    /// @dev Set by a NoCredits refusal, cleared by a recovery. A recovery needs a positive top-up after the refusal
+    ///      (toppedUpSinceExhausted), so a smaller charge that the leftover credits already covered does not count.
     bool public creditsExhausted;
+    bool public toppedUpSinceExhausted;
     uint256 public replays;
     uint256 public zeroCallsRun;
     uint256 public maxFeeChanges;
@@ -393,7 +397,8 @@ contract AuditPrepHandler is Test {
         }
 
         StealthForwarder.Withdrawal memory w = _newW(si, token, amount, rcpt, maxFee);
-        bytes memory sig = _sign(stealthPks[si], fwd.hashWithdrawal(w));
+        bytes32 digest = fwd.hashWithdrawal(w);
+        bytes memory sig = _sign(stealthPks[si], digest);
 
         bool arm = token == address(reTok) && (seed >> 48) % 2 == 0;
         if (arm) _armReentry(si);
@@ -416,7 +421,9 @@ contract AuditPrepHandler is Test {
         }
         if (!success) return;
         if (!feeOk) feeCapBreach++;
-        _book(w, sig, fee, by, abi.decode(ret, (bytes32)));
+        // The execution record is checked under the digest the stealth signed, not the one the forwarder returned.
+        if (abi.decode(ret, (bytes32)) != digest) digestMismatch++;
+        _book(w, sig, fee, by, digest);
         sweepsOk++;
         if (amount == 0) zeroAmountSweepsOk++;
         if (fee == cap && cap != 0) boundaryFeeOk++;
@@ -477,6 +484,7 @@ contract AuditPrepHandler is Test {
                 // Credit exhaustion: refused with NoCredits and nothing moved, digest not consumed.
                 noCreditsSeen++;
                 creditsExhausted = true;
+                toppedUpSinceExhausted = false;
                 if (selectorOf(ret) != GasTank.NoCredits.selector) creditErrorWrong++;
                 (uint256 credAfter,,,,) = tank.accounts(integrator);
                 if (
@@ -487,15 +495,17 @@ contract AuditPrepHandler is Test {
             }
             return;
         }
+        if (abi.decode(ret, (bytes32)) != digest) digestMismatch++;
         _book(w, sig, 0, address(reRelayer), digest);
         ghostIntegratorCredits -= maxCharge;
         ghostOwedReRelayer += maxCharge;
         sponsoredOk++;
         if (maxCharge == 0) zeroChargeOk++;
-        if (creditsExhausted && maxCharge != 0) {
-            // A charged sponsored sweep settled after an earlier NoCredits: the top-up restored service.
+        if (creditsExhausted && toppedUpSinceExhausted && maxCharge != 0) {
+            // A charged sponsored sweep settled after an earlier NoCredits and a later positive top-up.
             creditRecoveries++;
             creditsExhausted = false;
+            toppedUpSinceExhausted = false;
         }
     }
 
@@ -504,6 +514,7 @@ contract AuditPrepHandler is Test {
         vm.deal(address(this), amount);
         tank.depositEth{value: amount}(integrator);
         ghostIntegratorCredits += amount;
+        if (creditsExhausted && amount != 0) toppedUpSinceExhausted = true;
     }
 
     /// @notice The re-entrant relayer claims; its receive() re-enters claim(). It must get exactly what it was owed.
@@ -730,6 +741,7 @@ contract AuditPrepInvariant is Base {
             }
         }
         assertEq(h.executionRecordWrong(), 0, "execution record does not name the time and relayer");
+        assertEq(h.digestMismatch(), 0, "forwarder returned a digest other than the signed one");
     }
 
     function invariant_relayHoldsNothing() public view {
@@ -864,6 +876,39 @@ contract AuditPrepInvariant is Base {
         invariant_zeroValueInert();
         invariant_reentrancyBlocked();
         invariant_feeCapBounds();
+        invariant_modelMatches();
+        invariant_tankEthExact();
+    }
+
+    /// @notice A charge the leftover credits still cover after a NoCredits refusal is not a recovery, nor is one after
+    ///         a zero top-up. Only a charged sweep after a positive top-up counts.
+    function test_recoveryNeedsPositiveTopUp() public {
+        // 5e13 credits: two 2e13 charges leave 1e13, a third 2e13 charge hits NoCredits
+        h.sponsoredSweep((1 << 40) | 1, 1e18, 2e13);
+        h.sponsoredSweep((1 << 40) | 2, 1e18, 2e13);
+        h.sponsoredSweep((1 << 40) | 3, 1e18, 2e13);
+        assertEq(h.noCreditsSeen(), 1, "NoCredits not reached");
+        assertTrue(h.creditsExhausted(), "exhaustion not recorded");
+
+        // smaller charge paid from the leftover 1e13, no top-up: settles but is not a recovery
+        h.sponsoredSweep((1 << 40) | 1, 1e18, 5e12);
+        assertEq(h.sponsoredOk(), 3, "smaller charge did not settle");
+        assertEq(h.creditRecoveries(), 0, "charge from leftover credits counted as recovery");
+
+        // a zero top-up is not a top-up
+        h.topUp(0);
+        h.sponsoredSweep((1 << 40) | 2, 1e18, 5e12);
+        assertEq(h.sponsoredOk(), 4, "second smaller charge did not settle");
+        assertEq(h.creditRecoveries(), 0, "charge after a zero top-up counted as recovery");
+        assertTrue(h.creditsExhausted(), "exhaustion cleared without a recovery");
+
+        // positive top-up, then a charged sweep: recovery
+        h.topUp(2e13);
+        h.sponsoredSweep((1 << 40) | 3, 1e18, 2e13);
+        assertEq(h.creditRecoveries(), 1, "recovery after a positive top-up not counted");
+        assertFalse(h.creditsExhausted(), "exhaustion not cleared by the recovery");
+
+        invariant_delegatedSweepAccounting();
         invariant_modelMatches();
         invariant_tankEthExact();
     }
