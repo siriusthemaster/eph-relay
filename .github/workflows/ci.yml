@@ -26,8 +26,13 @@ jobs:
         with:
           node-version: 22
       - run: forge build --sizes
-      # fork tests are skipped unless MAINNET_FORK_RPC_URL is set, so no RPC secret is needed
-      - run: forge test -vv
+      # fork tests are skipped unless MAINNET_FORK_RPC_URL is set, so no RPC secret is needed.
+      # Fuzz and invariant campaigns are seeded from the commit under test (the PR head, not the merge commit),
+      # so every commit fuzzes a fresh seed and any failure replays locally with FUZZ_SHA=<sha> scripts/fuzz-seeded.sh
+      - name: forge test (fuzz seed = commit SHA)
+        env:
+          FUZZ_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: scripts/fuzz-seeded.sh -vv
       - name: Build matches pins.json
         run: scripts/pins-check.sh
 
