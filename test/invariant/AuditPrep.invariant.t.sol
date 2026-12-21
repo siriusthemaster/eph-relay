@@ -172,6 +172,10 @@ contract AuditPrepHandler is Test {
     uint256 constant NT = 3;
     uint256 constant NR = 3;
     uint256 constant MAX_CHARGE = 2e13; // below (60k overhead) * 1 gwei, so every sponsored charge is exactly maxCharge
+    /// @dev Integrator credits start at INITIAL_CREDITS and top-ups add at most MAX_TOP_UP, both a few MAX_CHARGE, so
+    ///      a short run of sponsored sweeps drains the tank, hits NoCredits, and a later top-up recovers it.
+    uint256 public constant INITIAL_CREDITS = 5e13;
+    uint256 constant MAX_TOP_UP = 4e13;
 
     StealthForwarder public immutable fwd;
     StealthDelegate public immutable delegate;
@@ -219,6 +223,8 @@ contract AuditPrepHandler is Test {
     uint256 public replayNotRefused;
     uint256 public zeroValueNotInert;
     uint256 public tankMismatch;
+    uint256 public creditErrorWrong;
+    uint256 public noCreditsNotInert;
     bytes public lastUnexpected;
 
     // coverage counters
@@ -229,6 +235,9 @@ contract AuditPrepHandler is Test {
     uint256 public reentrantSweeps;
     uint256 public sponsoredOk;
     uint256 public zeroChargeOk;
+    uint256 public noCreditsSeen;
+    uint256 public creditRecoveries;
+    bool public creditsExhausted;
     uint256 public replays;
     uint256 public zeroCallsRun;
     uint256 public maxFeeChanges;
@@ -451,6 +460,10 @@ contract AuditPrepHandler is Test {
         sp.signature = _sign(_integratorPk, tank.hashVoucher(sp, digest));
 
         bool ok = ghostIntegratorCredits >= maxCharge;
+        (uint256 credBefore,,,,) = tank.accounts(integrator);
+        uint256 owedBefore = tank.owedEth(address(reRelayer));
+        uint256 tankBefore = address(tank).balance;
+        uint256 stealthBefore = _bal(token, stealths[si]);
         vm.txGasPrice(1 gwei);
         vm.prank(address(reRelayer));
         (bool success, bytes memory ret) =
@@ -459,16 +472,35 @@ contract AuditPrepHandler is Test {
             modelMismatch++;
             _unexpected(ret);
         }
-        if (!success) return;
+        if (!success) {
+            if (!ok) {
+                // Credit exhaustion: refused with NoCredits and nothing moved, digest not consumed.
+                noCreditsSeen++;
+                creditsExhausted = true;
+                if (selectorOf(ret) != GasTank.NoCredits.selector) creditErrorWrong++;
+                (uint256 credAfter,,,,) = tank.accounts(integrator);
+                if (
+                    credAfter != credBefore || tank.owedEth(address(reRelayer)) != owedBefore
+                        || address(tank).balance != tankBefore || _bal(token, stealths[si]) != stealthBefore
+                        || fwd.executedAt(digest) != 0
+                ) noCreditsNotInert++;
+            }
+            return;
+        }
         _book(w, sig, 0, address(reRelayer), digest);
         ghostIntegratorCredits -= maxCharge;
         ghostOwedReRelayer += maxCharge;
         sponsoredOk++;
         if (maxCharge == 0) zeroChargeOk++;
+        if (creditsExhausted && maxCharge != 0) {
+            // A charged sponsored sweep settled after an earlier NoCredits: the top-up restored service.
+            creditRecoveries++;
+            creditsExhausted = false;
+        }
     }
 
     function topUp(uint256 amount) external {
-        amount = bound(amount, 0, 1e15);
+        amount = bound(amount, 0, MAX_TOP_UP);
         vm.deal(address(this), amount);
         tank.depositEth{value: amount}(integrator);
         ghostIntegratorCredits += amount;
@@ -621,7 +653,9 @@ contract AuditPrepHandler is Test {
 ///   4. relayer fee cap: no sweep ever pays a fee above w.maxFee or above MAX_FEE_BPS of the amount, under any
 ///      MAX_FEE_BPS governance can set; a fee one wei above either cap reverts FeeTooHigh, a fee exactly at the
 ///      MAX_FEE_BPS cap settles
-///   5. tank ETH: the GasTank holds exactly the integrators' credits plus the relayer's claim, mirrored exactly
+///   5. tank ETH: the GasTank holds exactly the integrators' credits plus the relayer's claim, mirrored exactly;
+///      credits are small enough that sponsored sweeps exhaust them: a sweep the credits cannot cover reverts
+///      NoCredits and moves nothing, and a later top-up restores sponsored service
 /// @author Sirius (@siriusthemaster)
 /// forge-config: default.invariant.runs = 256
 /// forge-config: default.invariant.depth = 128
@@ -663,7 +697,7 @@ contract AuditPrepInvariant is Base {
             reTok.mint(s, 1_000_000e18);
         }
         vm.prank(integrator);
-        tank.depositEth{value: 1 ether}(integrator);
+        tank.depositEth{value: h.INITIAL_CREDITS()}(integrator);
         h.snapshot();
 
         targetContract(address(h));
@@ -767,6 +801,8 @@ contract AuditPrepInvariant is Base {
         assertEq(tank.owedEth(address(reRelayer)), h.ghostOwedReRelayer(), "relayer claim off the mirror");
         assertEq(address(tank).balance, c1 + c2 + h.ghostOwedReRelayer(), "tank ETH is not credits plus claims");
         assertEq(h.tankMismatch(), 0, "claim or refund paid other than exactly once");
+        assertEq(h.creditErrorWrong(), 0, "sponsored sweep without credits not refused with NoCredits");
+        assertEq(h.noCreditsNotInert(), 0, "NoCredits refusal moved funds, credits or consumed the digest");
         assertEq(reRelayer.received(), h.ghostClaimedReRelayer(), "relayer received other than its claims");
         assertEq(reIntegrator.received(), h.ghostRefundedReIntegrator(), "integrator received other than its refunds");
     }
@@ -789,6 +825,13 @@ contract AuditPrepInvariant is Base {
         // sponsored, maxCharge > 0 and maxCharge == 0
         h.sponsoredSweep((1 << 40), 1e18, 1e13);
         h.sponsoredSweep(0, 1e18, 0);
+        // drain the tank: 5e13 - 1e13 = 4e13, then two 2e13 charges leave 0, the third hits NoCredits
+        h.sponsoredSweep((1 << 40) | 1, 1e18, 2e13);
+        h.sponsoredSweep((1 << 40) | 2, 1e18, 2e13);
+        h.sponsoredSweep((1 << 40) | 3, 1e18, 2e13);
+        // top up and recover
+        h.topUp(2e13);
+        h.sponsoredSweep((1 << 40) | 3, 1e18, 2e13);
         h.relayerClaim();
         h.integratorCycle(1 ether);
         h.integratorCycle(0);
@@ -804,7 +847,9 @@ contract AuditPrepInvariant is Base {
         assertEq(h.zeroAmountSweepsOk(), 1, "zero-amount sweep not reached");
         assertEq(h.reentrantSweeps(), 1, "re-entrant sweep not reached");
         assertEq(reTok.reentries(), 1, "token hook did not fire");
-        assertEq(h.sponsoredOk(), 2, "sponsored sweeps not reached");
+        assertEq(h.sponsoredOk(), 5, "sponsored sweeps not reached");
+        assertEq(h.noCreditsSeen(), 1, "NoCredits path not reached");
+        assertEq(h.creditRecoveries(), 1, "recovery after a top-up not reached");
         assertEq(h.zeroChargeOk(), 1, "zero-charge sponsored sweep not reached");
         assertEq(reRelayer.reentries(), 1, "claim re-entry not reached");
         assertEq(reIntegrator.reentries(), 1, "refund re-entry not reached");
