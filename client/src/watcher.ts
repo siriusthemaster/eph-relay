@@ -1,8 +1,11 @@
-import { BaseError, ContractFunctionRevertedError, type Address, type Hex, type PublicClient } from "viem";
+import { type Address, type Hex, type PublicClient } from "viem";
 import { artifact } from "./abi.js";
 import type { Relayer } from "./relayer.js";
+import { revertName } from "./revert.js";
 import { requireRpcArray, requireRpcBigInt, requireRpcBoolean } from "./rpcGuard.js";
 import type { Pull, Withdrawal } from "./types.js";
+
+export { revertName };
 
 const REG = artifact("RelayerRegistry.sol").abi;
 const FWD = artifact("StealthForwarder.sol").abi;
@@ -93,16 +96,6 @@ export const DEFAULT_WATCHER_CONFIG: WatcherConfig = {
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   random: Math.random,
 };
-
-/** Name of the custom error a viem call reverted with, if any. */
-export function revertName(e: unknown): string | undefined {
-  if (e instanceof BaseError) {
-    const r = e.walk((x) => x instanceof ContractFunctionRevertedError) as ContractFunctionRevertedError | null;
-    if (r?.data?.errorName) return r.data.errorName;
-  }
-  const m = /\b(StillExecutable|ProbeGas|AlreadyExecuted|NotRegistered|ChallengeMismatch)\b/.exec(String((e as any)?.message ?? e));
-  return m?.[1];
-}
 
 /** Errors after which retrying the rebuttal can never help. */
 const FATAL = new Set(["NotRegistered", "ChallengeMismatch"]);

@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { timingSafeEqual } from "node:crypto";
 import type { Address, Hex } from "viem";
 import type { RelayRequest, RelayerConfig } from "./relayer.js";
+import { revertName } from "./revert.js";
 import { matchRoute } from "./route.js";
 import { BadRequest, parseRelayRequest } from "./schema.js";
 import { NO_SPONSOR, type Receipt } from "./types.js";
@@ -376,8 +377,9 @@ export class RelayServer {
           try {
             rebuttalTx = await this.relayer.proveUnexecutable(rr);
           } catch (e) {
-            stillExecutable = /StillExecutable|Executable\(\)/.test(shortErr(e));
-            console.error("[relay-server] rebuttal not sent", result.txHash, shortErr(e));
+            const name = revertName(e);
+            stillExecutable = name === "StillExecutable";
+            console.error("[relay-server] rebuttal not sent", result.txHash, name ?? shortErr(e));
           }
         }
         if (stillExecutable) {

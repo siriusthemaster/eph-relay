@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
-import { encodeAbiParameters, encodeEventTopics, type Address, type Hex } from "viem";
+import { createPublicClient, createWalletClient, custom, encodeAbiParameters, encodeErrorResult, encodeEventTopics, type Address, type Hex } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { foundry } from "viem/chains";
 import { RelayServer, DEFAULTS, ERR, type RelayerLike, type RelayOutcome, type ServerConfig } from "../src/server.js";
-import { outcomeFromLogs, type RelayRequest } from "../src/relayer.js";
+import { Relayer, outcomeFromLogs, type RelayRequest } from "../src/relayer.js";
 import { artifact } from "../src/abi.js";
 
 // V1-REL-01 hardening (pattern from the 0xbow relayer fixes, privacy-pools-core PR 142):
@@ -83,7 +85,7 @@ test("V1-REL-01: reverted but still executable: no rebuttal, retry allowed so th
   let n = 0;
   const s = stub({
     confirm: async () => (n++ === 0 ? { status: "reverted", executed: false, feeReceived: 0n } : OK),
-    proveUnexecutable: async () => { throw Object.assign(new Error("x"), { shortMessage: "StillExecutable" }); },
+    proveUnexecutable: async () => { throw new Error("StillExecutable()"); },
   });
   await run({}, s, async (u) => {
     const r = await post(u, body());
@@ -93,6 +95,54 @@ test("V1-REL-01: reverted but still executable: no rebuttal, retry allowed so th
     assert.equal(r2.status, 200); assert.equal(((await r2.json()) as any).confirmed, true);
     assert.equal(s.calls.submit, 2);
   });
+});
+
+/** proveUnexecutable of the real Relayer against a node whose eth_call reverts with this registry error (no network). */
+function realRebuttal(errorName: string) {
+  const data = encodeErrorResult({ abi: artifact("RelayerRegistry.sol").abi, errorName } as never);
+  const sent: string[] = [];
+  const transport = custom({
+    request: async ({ method }: { method: string }) => {
+      sent.push(method);
+      if (method === "eth_call") throw Object.assign(new Error("execution reverted"), { code: 3, data });
+      throw new Error("unexpected " + method);
+    },
+  }, { retryCount: 0 });
+  const relayer = new Relayer(
+    createPublicClient({ chain: foundry, transport }) as never,
+    createWalletClient({ account: privateKeyToAccount(generatePrivateKey()), chain: foundry, transport }) as never,
+    { forwarder: A(0xf), registry: A(0xe), tank: A(0xd), minFeeBps: 50n, receiptWindow: 120n, keepLogs: false },
+  );
+  return { prove: (q: RelayRequest) => relayer.proveUnexecutable(q), sent };
+}
+
+test("V1-REL-01: a real viem StillExecutable revert is recognised, so the nonce is unblocked", async () => {
+  let n = 0;
+  const node = realRebuttal("StillExecutable");
+  const s = stub({
+    confirm: async () => (n++ === 0 ? { status: "reverted", executed: false, feeReceived: 0n } : OK),
+    proveUnexecutable: node.prove,
+  });
+  await run({}, s, async (u) => {
+    const r = await post(u, body());
+    const j = (await r.json()) as any;
+    assert.equal(r.status, 502); assert.equal(j.retryable, true); assert.equal(j.rebuttalTx, undefined);
+    assert.deepEqual(node.sent, ["eth_call"]);
+    assert.equal((await post(u, body())).status, 200);
+    assert.equal(s.calls.submit, 2);
+  });
+});
+
+test("V1-REL-01: any other registry revert keeps the nonce blocked", async () => {
+  for (const name of ["AlreadyExecuted", "NotRegistered", "ProbeGas", "NotExecutable"]) {
+    const s = stub({ confirm: async () => ({ status: "reverted", executed: false, feeReceived: 0n }), proveUnexecutable: realRebuttal(name).prove });
+    await run({}, s, async (u) => {
+      const r = await post(u, body());
+      assert.equal(r.status, 502); assert.equal(((await r.json()) as any).retryable, false, name);
+      assert.equal((await post(u, body())).status, 409, name);
+      assert.equal(s.calls.submit, 1);
+    });
+  }
 });
 
 test("success status without our Withdrawn event: WITHDRAWAL_NOT_EXECUTED", async () => {
