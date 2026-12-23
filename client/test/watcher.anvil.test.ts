@@ -73,11 +73,11 @@ test("watcher on anvil: rebuts a drained challenge and relays an executable one"
     await send(relayerAcct, reg.address, reg.abi, "setPolicy", [eph.address, 50, 600]);
 
     let nonce = 0n;
-    const post = async () => {
+    const post = async (feeBps = 100n) => {
       const stealth = await fresh("0");
       const amount = 1_000n * 10n ** 18n;
       await send(deployer, eph.address, eph.abi, "transfer", [stealth.address, amount]);
-      const w: Withdrawal = { stealth: stealth.address, token: eph.address, amount, recipient: privateKeyToAccount(generatePrivateKey()).address, maxFee: amount / 100n, nonce: ++nonce, notBefore: 0n, deadline: (await now()) + 86400n, exclusiveRelayer: ZERO, exclusiveUntil: 0n };
+      const w: Withdrawal = { stealth: stealth.address, token: eph.address, amount, recipient: privateKeyToAccount(generatePrivateKey()).address, maxFee: (amount * feeBps) / 10_000n, nonce: ++nonce, notBefore: 0n, deadline: (await now()) + 86400n, exclusiveRelayer: ZERO, exclusiveUntil: 0n };
       const sig = await signWithdrawal(stealth, chain.id, fwd.address, w);
       const pull = await signPermitPull(stealth, { address: eph.address, name: "ephemeral", nonce: 0n, chainId: chain.id }, fwd.address, w.amount, w.deadline);
       const rc = await send(challenger, reg.address, reg.abi, "challenge", [relayerAcct.address, w, sig, pull]);
@@ -91,10 +91,14 @@ test("watcher on anvil: rebuts a drained challenge and relays an executable one"
     // B: posted and still executable -> watcher relays it.
     const b = await post();
     assert.equal(a.pull.mode, Mode.PERMIT);
+    // C: the on-chain policy (10 bps) is below the relayer's own floor (50 bps), so the registry accepts a challenge
+    // the relayer would refuse over HTTP. The watcher must still relay it, for the signed maxFee.
+    await send(relayerAcct, reg.address, reg.abi, "setPolicy", [eph.address, 10, 600]);
+    const c = await post(10n);
 
     const w = new ChallengeWatcher(viemOps(relayer, params.address), { log: () => {}, pollMs: 50, backoffBaseMs: 50, backoffMaxMs: 200 });
     const started = await w.scanOnce();
-    assert.equal(started.length, 2, "both Challenged events found");
+    assert.equal(started.length, 3, "all Challenged events found");
     const out = await w.drain();
     const byDigest = (d: Hex) => [...out.entries()].find(([k]) => k.startsWith(d.toLowerCase()))![1];
     assert.equal(byDigest(a.digest), "rebutted");
@@ -102,6 +106,9 @@ test("watcher on anvil: rebuts a drained challenge and relays an executable one"
     assert.equal(await read(reg.address, reg.abi, "challengeRebutted", [a.digest, relayerAcct.address]), true);
     assert.notEqual(await read(fwd.address, fwd.abi, "executedAt", [b.digest]), 0n);
     assert.equal(await read(eph.address, eph.abi, "balanceOf", [b.w.recipient]), b.w.amount - (b.w.amount * 50n) / 10_000n);
+    assert.equal(byDigest(c.digest), "executed");
+    assert.notEqual(await read(fwd.address, fwd.abi, "executedAt", [c.digest]), 0n);
+    assert.equal(await read(eph.address, eph.abi, "balanceOf", [c.w.recipient]), c.w.amount - c.w.maxFee);
     // Slashing A is now impossible.
     await t.increaseTime({ seconds: 3 * 3600 });
     await t.mine({ blocks: 1 });

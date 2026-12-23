@@ -337,7 +337,7 @@ export function viemOps(relayer: Relayer, params: Address, opts: { onExecutable?
     },
   };
   if (opts.onExecutable !== false) {
-    ops.execute = async (ev) => relayer.submit({ withdrawal: ev.withdrawal, stealthSig: ev.stealthSig, pull: ev.pull }, relayer.quoteFee(ev.withdrawal));
+    ops.execute = async (ev) => relayer.submit({ withdrawal: ev.withdrawal, stealthSig: ev.stealthSig, pull: ev.pull }, relayer.challengeFee(ev.withdrawal));
   }
   return ops;
 }

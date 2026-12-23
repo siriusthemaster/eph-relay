@@ -122,9 +122,10 @@ PARAMS=0x... npm run watch
 
 The watcher polls `RelayerRegistry` for `Challenged` events addressed to this relayer. For each one it either posts
 `proveUnexecutable` (when the withdrawal can no longer execute) or, while it is still executable and `EXECUTE` is
-not `0`, relays the withdrawal itself. Gas limit and gas price are capped as listed above. Transient RPC errors
-are retried with capped exponential backoff (1 s base, 60 s max, `DEFAULT_WATCHER_CONFIG`). Each challenge ends as
-one of `rebutted`, `executed`, `expired`, `fatal` or `stopped`.
+not `0`, relays the withdrawal itself. The registry checks a challenge against the on-chain policy, not against
+`MIN_FEE_BPS`, so the watcher relays for the signed `maxFee` when that is below `MIN_FEE_BPS`. Gas limit and gas
+price are capped as listed above. Transient RPC errors are retried with capped exponential backoff (1 s base, 60 s
+max, `DEFAULT_WATCHER_CONFIG`). Each challenge ends as one of `rebutted`, `executed`, `expired`, `fatal` or `stopped`.
 
 `SIGINT` and `SIGTERM` stop the scan loop and wait for open jobs before exit. Keep the watcher running for as long
 as the relayer is registered, including the unbonding period (section 5).
