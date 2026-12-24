@@ -37,6 +37,8 @@ jobs:
         env:
           FUZZ_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: scripts/fuzz-seeded.sh -vv
+      - name: pins.mjs unit tests (mocked eth_getCode, EIP-7702 delegated EOA)
+        run: node --test scripts/pins.test.mjs
       - name: Build matches pins.json
         run: scripts/pins-check.sh
 
