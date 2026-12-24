@@ -206,7 +206,8 @@ Server (`RelayServer` in `client/src/server.ts`):
 - a promise chain that sends live transactions one at a time.
 
 Watcher (`ChallengeWatcher` in `client/src/watcher.ts`): the next block to scan, a map of open challenge jobs and
-a map of finished outcomes. On start it scans back `LOOKBACK_BLOCKS` from the head.
+a map of finished outcomes. On start it scans back `LOOKBACK_BLOCKS` from the head. Every later scan
+reads the last 32 blocks again (`rescanBlocks`), so a lagging node or a short reorg does not hide a challenge.
 
 Files written by other scripts, not by the server or the watcher: `script/DeploySepolia.s.sol` writes the
 deployment file (`deployments/sepolia.json` by default), and `client/scripts/smoke-sepolia.ts` rewrites

@@ -262,3 +262,71 @@ test("restart with an overlapping lookback: an already rebutted challenge is see
   assert.equal(w2.outcomes.get(ChallengeWatcher.key(x)), "rebutted");
   sentOnce(c, [x.digest]);
 });
+
+test("getLogs answered by a node one block behind: the challenge in the skipped block is found on the next scan", async () => {
+  const x = ev(50, 100n);
+  const c = chain([x]);
+  const inner = c.challengedLogs;
+  let nodeHead = 99n; // eth_blockNumber said 100, but this node has no block 100 yet and answers with an empty list
+  c.challengedLogs = async (from, to) => (await inner(from, to)).filter((e) => e.blockNumber <= nodeHead);
+  const w = new ChallengeWatcher(c, cfg(c, { lookbackBlocks: 10n }));
+  assert.equal((await w.scanOnce()).length, 0);
+  nodeHead = 101n;
+  c.head = 101n;
+  assert.equal((await w.scanOnce()).length, 1);
+  await w.drain();
+  sentOnce(c, [x.digest]);
+});
+
+test("reorg puts a Challenged tx into an already scanned block: it is found on the next scan", async () => {
+  const c = chain([]);
+  const w = new ChallengeWatcher(c, cfg(c, { lookbackBlocks: 10n }));
+  assert.equal((await w.scanOnce()).length, 0);
+  const x = ev(51, 99n);
+  c.logs = [x];
+  c.head = 101n;
+  assert.equal((await w.scanOnce()).length, 1);
+  await w.drain();
+  sentOnce(c, [x.digest]);
+});
+
+test("rescan depth: the last rescanBlocks are read again, never below the first scanned block", async () => {
+  const c = chain([]);
+  const w = new ChallengeWatcher(c, cfg(c, { lookbackBlocks: 5n, rescanBlocks: 8n }));
+  await w.scanOnce();
+  c.head = 101n;
+  await w.scanOnce();
+  c.head = 120n;
+  await w.scanOnce();
+  c.head = 118n; // a node that is behind does not move the cursor back
+  await w.scanOnce();
+  await w.scanOnce();
+  assert.deepEqual(c.ranges, [[95n, 100n], [95n, 101n], [95n, 120n], [113n, 118n], [113n, 118n]]);
+});
+
+test("state read from a node that does not have the challenge yet (challengedAt 0): waits, then answers", async () => {
+  const x = ev(52, 100n);
+  const c = chain([x]);
+  c.t = 1_800_000_000n; // real timestamps: 0 + window + grace is far in the past
+  const inner = c.status;
+  let reads = 0;
+  c.status = async (e) => (reads++ < 2 ? { executed: false, rebutted: false, challengedAt: 0n } : inner(e));
+  const w = new ChallengeWatcher(c, cfg(c, { lookbackBlocks: 10n }));
+  await w.scanOnce();
+  await w.drain();
+  assert.equal(w.outcomes.get(ChallengeWatcher.key(x)), "rebutted");
+  sentOnce(c, [x.digest]);
+});
+
+test("challenge that never appears in state (orphaned): closes as expired after one full window, nothing sent", async () => {
+  const x = ev(53, 100n);
+  const c = chain([x]);
+  c.t = 1_800_000_000n;
+  c.status = async () => ({ executed: false, rebutted: false, challengedAt: 0n });
+  const w = new ChallengeWatcher(c, cfg(c, { lookbackBlocks: 10n }));
+  await w.scanOnce();
+  await w.drain();
+  assert.equal(w.outcomes.get(ChallengeWatcher.key(x)), "expired");
+  assert.ok(c.t > 1_800_000_000n + 3_720n);
+  assert.equal(c.sent.length, 0);
+});
