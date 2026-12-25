@@ -5,6 +5,7 @@ import { encodeAbiParameters, encodeEventTopics, type Address, type Hex } from "
 import { RelayServer, DEFAULTS, ERR, type RelayerLike, type RelayOutcome, type ServerConfig } from "../src/server.js";
 import { outcomeFromLogs, type RelayRequest } from "../src/relayer.js";
 import { artifact } from "../src/abi.js";
+import { DEADLINE, within } from "./support/deadline.js";
 
 // V1-REL-01 hardening (pattern from the 0xbow relayer fixes, privacy-pools-core PR 142):
 // a mined tx is not an executed withdrawal, one nonce is one in-flight request, and the fee must really arrive.
@@ -133,19 +134,25 @@ test("no receipt in time: 202 pending, counted unconfirmed, nonce stays blocked"
   });
 });
 
-test("in-flight lock: two concurrent requests for one (stealth, nonce) never both reach validate", async () => {
+test("in-flight lock: two concurrent requests for one (stealth, nonce) never both reach validate", DEADLINE, async () => {
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const inValidate = new Promise<void>((r) => (entered = r));
   const s = stub();
   const v = s.r.validate;
-  s.r.validate = async (q, n) => { await gate; return v(q, n); };
+  s.r.validate = async (q, n) => { entered(); await gate; return v(q, n); };
   await run({}, s, async (u) => {
     const p1 = post(u, body());
-    await new Promise((r) => setTimeout(r, 50));
-    const r2 = await post(u, body({ maxFee: "9000" })); // same nonce, different digest
-    assert.equal(r2.status, 409); assert.equal(((await r2.json()) as any).error, ERR.IN_FLIGHT);
-    release();
-    assert.equal((await p1).status, 200);
+    try {
+      await within(inValidate, 5_000, "the first request to enter validate"); // it now holds the lock: an event, not a 50 ms guess
+      // Bounded: if the lock regressed, this request would also park in validate and only the finally below frees it.
+      const r2 = await within(post(u, body({ maxFee: "9000" })), 5_000, "the second request"); // same nonce, different digest
+      assert.equal(r2.status, 409); assert.equal(((await r2.json()) as any).error, ERR.IN_FLIGHT);
+    } finally {
+      release(); // never leave the first request parked, even when an assertion above failed
+    }
+    assert.equal((await within(p1, 5_000, "the first request"))!.status, 200);
     assert.equal(s.calls.validate, 1); assert.equal(s.calls.submit, 1); assert.equal(s.calls.receipt, 1);
   });
 });
