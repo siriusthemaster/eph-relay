@@ -12,6 +12,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { mainnet, sepolia } from "viem/chains";
 import { Relayer } from "../src/relayer.js";
 import { DEFAULTS, RelayServer, fromRelayer } from "../src/server.js";
+import { Telemetry, stderrSink } from "../src/telemetry.js";
 
 const env = (k: string, d?: string) => {
   const v = process.env[k] ?? d;
@@ -60,7 +61,7 @@ async function main() {
     trustProxy: env("TRUST_PROXY", "0") === "1",
     confirmTimeoutMs: Number(env("CONFIRM_TIMEOUT_SEC", "90")) * 1000,
     corsOrigin: opt("CORS_ORIGIN"),
-  });
+  }, Date.now, new Telemetry(env("RELAY_TELEMETRY_LOG", "1") === "1" ? stderrSink : null));
   const port = Number(env("PORT", "8787"));
   await server.listen(port, host);
   console.log(`[relay-server] chain ${id}, relayer ${relayer.address}, listening on http://${host}:${port}, ${dryRun ? "DRY RUN (no broadcast)" : "LIVE"}`);

@@ -4,7 +4,9 @@ import type { Address, Hex } from "viem";
 import type { RelayRequest, RelayerConfig } from "./relayer.js";
 import { matchRoute } from "./route.js";
 import { BadRequest, parseRelayRequest } from "./schema.js";
-import { NO_SPONSOR, type Receipt } from "./types.js";
+import { Telemetry, type Outcome } from "./telemetry.js";
+import { Mode, NO_SPONSOR, type Receipt } from "./types.js";
+import { StatusLine, type RecoveryProbe } from "./statusLine.js";
 
 /** The slice of Relayer the server uses (the real Relayer satisfies it; tests pass a stub). */
 export interface RelayerLike {
@@ -26,6 +28,10 @@ export interface RelayerLike {
   confirm?(txHash: Hex, req: RelayRequest, timeoutMs: number): Promise<RelayOutcome>;
   /** RELAY-01 rebuttal for a receipted withdrawal that can no longer execute. Throws if it is still executable. */
   proveUnexecutable?(req: RelayRequest): Promise<Hex>;
+  /** C-217 recovery read: the forwarder executed this digest (executedAt != 0). Optional, like confirm. */
+  executed?(digest: Hex): Promise<boolean>;
+  /** C-217 recovery read: what the node knows about a tx hash (`missing`: no receipt and not in the pool). */
+  txState?(hash: Hex): Promise<"success" | "reverted" | "pending" | "missing">;
 }
 
 /** What the chain says about one relay tx. */
@@ -105,7 +111,43 @@ export class RelayServer {
     readonly relayer: RelayerLike,
     readonly cfg: ServerConfig,
     readonly now: () => number = Date.now,
+    /** Latency and outcome telemetry, kept apart. No sink by default; scripts/serve.ts passes stderrSink. */
+    readonly telemetry: Telemetry = new Telemetry(),
+    /**
+     * C-217: one forward-only status line per relay (kind `sweep` for an EIP-7702 delegate pull, `relay` otherwise),
+     * keyed by withdrawal digest, clock in unix seconds from `now`. Stuck checks and recovery run only on requests and
+     * status reads, never on a timer. Not passed: nothing changes.
+     */
+    readonly status?: StatusLine,
   ) {}
+
+  /** Nonce key of each tracked digest, so recovery can release the dedupe lock of a dropped relay. */
+  private nonceKeys = new Map<string, string>();
+
+  private nowSec(): number {
+    return Math.floor(this.now() / 1000);
+  }
+
+  /**
+   * Event-driven stuck-relay recovery (C-217): runs on POST /relay and GET /status only. Needs the optional
+   * executed and txState reads. A dropped or reverted relay whose withdrawal can still execute gets its dedupe
+   * lock released, so the client may post the same request again; an executed one is moved to done.
+   */
+  private async recoverStuck(): Promise<void> {
+    const r = this.relayer;
+    if (!this.status || !r.executed || !r.txState) return;
+    const probe: RecoveryProbe = { executed: (id) => r.executed!(id as Hex), tx: (h) => r.txState!(h as Hex) };
+    try {
+      for (const x of await this.status.recover(this.nowSec(), probe)) {
+        if (x.action !== "retryable" && x.action !== "reverted") continue;
+        this.seen.delete(x.id);
+        const k = this.nonceKeys.get(x.id);
+        if (k) this.seen.delete(k);
+      }
+    } catch {
+      /* RPC down: try again on the next event */
+    }
+  }
 
   listen(port: number, host = "127.0.0.1"): Promise<Server> {
     this.server = createServer((req, res) => void this.handle(req, res));
@@ -223,6 +265,10 @@ export class RelayServer {
         } catch {
           /* RPC down: still report the rest */
         }
+        if (this.status) {
+          this.status.onHealthRead(balanceWei !== null, this.nowSec());
+          await this.recoverStuck();
+        }
         return this.json(res, 200, {
           ok: true,
           dryRun: this.cfg.dryRun,
@@ -241,28 +287,57 @@ export class RelayServer {
             tokenAllowlist: this.cfg.tokenAllowlist ? [...this.cfg.tokenAllowlist] : null,
           },
           counters: this.counters,
+          telemetry: this.telemetry.snapshot(),
+          // Counts only: digests of pending withdrawals are not shown to anyone who can read /status.
+          ...(this.status ? { statusLine: this.status.counts() } : {}),
           uptimeSec: Math.floor((this.now() - this.startedAt) / 1000),
         });
       }
       if (pathname === "/relay") {
         if (req.method !== "POST") return this.json(res, 405, { ok: false, error: "use POST" });
-        return await this.relay(req, res);
+        // One outcome code per request, and the total latency, recorded on separate channels.
+        const t0 = this.telemetry.clock();
+        let recorded = false;
+        const outcome = (o: Outcome) => {
+          if (recorded) return;
+          recorded = true;
+          this.telemetry.outcome(o);
+        };
+        try {
+          return await this.relay(req, res, outcome);
+        } catch (e) {
+          outcome("internal_error");
+          throw e;
+        } finally {
+          outcome("unknown");
+          this.telemetry.latency("total", this.telemetry.clock() - t0);
+        }
       }
       return this.json(res, 404, { ok: false, error: "not found" });
     } catch (e) {
       this.json(res, 500, { ok: false, error: "internal error" });
-      console.error("[relay-server]", (e as Error).message);
+      // The error text can carry request data, so only its class name is logged.
+      console.error("[relay-server] internal error", errClass(e));
     }
   }
 
-  private async relay(req: IncomingMessage, res: ServerResponse) {
+  private async relay(req: IncomingMessage, res: ServerResponse, outcome: (o: Outcome) => void) {
+    if (this.status) {
+      this.status.onRequest(this.nowSec());
+      await this.recoverStuck();
+    }
     if (this.limited(this.ip(req))) {
       this.counters.rateLimited++;
+      outcome("rate_limited");
       res.setHeader("retry-after", String(Math.ceil(this.cfg.rateLimit.windowMs / 1000)));
       return this.json(res, 429, { ok: false, error: "rate limited" });
     }
-    if (!this.authorized(req)) return this.json(res, 401, { ok: false, error: "unauthorized" });
+    if (!this.authorized(req)) {
+      outcome("unauthorized");
+      return this.json(res, 401, { ok: false, error: "unauthorized" });
+    }
     if (!String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) {
+      outcome("unsupported_media_type");
       return this.json(res, 415, { ok: false, error: "content-type must be application/json" });
     }
     let rr: RelayRequest;
@@ -271,35 +346,37 @@ export class RelayServer {
     } catch (e) {
       this.counters.rejected++;
       const code = (e as { code?: number }).code === 413 ? 413 : 400;
+      outcome(code === 413 ? "body_too_large" : "bad_request");
       return this.json(res, code, { ok: false, error: (e as Error).message });
     }
     const w = rr.withdrawal;
-    const reject = (code: number, error: string) => {
+    const reject = (code: number, error: string, o: Outcome) => {
       this.counters.rejected++;
+      outcome(o);
       return this.json(res, code, { ok: false, error });
     };
 
     // Policy checks that need no RPC.
     const nowSec = BigInt(Math.floor(this.now() / 1000));
-    if (nowSec > w.deadline) return reject(422, "expired");
-    if (nowSec < w.notBefore) return reject(425, "notBefore not reached");
+    if (nowSec > w.deadline) return reject(422, "expired", "expired");
+    if (nowSec < w.notBefore) return reject(425, "notBefore not reached", "not_before");
     const me = this.relayer.address.toLowerCase();
     if (w.exclusiveRelayer.toLowerCase() !== "0x0000000000000000000000000000000000000000" && w.exclusiveRelayer.toLowerCase() !== me && nowSec < w.exclusiveUntil) {
-      return reject(422, "exclusive to another relayer");
+      return reject(422, "exclusive to another relayer", "exclusive_other_relayer");
     }
-    if (this.cfg.tokenAllowlist && !this.cfg.tokenAllowlist.has(w.token.toLowerCase())) return reject(422, "token not allowed");
-    if (w.maxFee * 10_000n > w.amount * this.cfg.maxFeeBps) return reject(422, `maxFee above ${this.cfg.maxFeeBps} bps of amount`);
+    if (this.cfg.tokenAllowlist && !this.cfg.tokenAllowlist.has(w.token.toLowerCase())) return reject(422, "token not allowed", "token_not_allowed");
+    if (w.maxFee * 10_000n > w.amount * this.cfg.maxFeeBps) return reject(422, `maxFee above ${this.cfg.maxFeeBps} bps of amount`, "max_fee_bps");
     const digest = this.relayer.digest(w);
     const nonceKey = `${this.relayer.chainId}:${w.stealth.toLowerCase()}:${w.nonce}`;
     const recent = (k: string) => {
       const t = this.seen.get(k);
       return t !== undefined && this.now() - t < 10 * 60_000;
     };
-    if (recent(digest) || recent(nonceKey)) return reject(409, "duplicate request");
-    if (this.inflight.has(nonceKey)) return reject(409, ERR.IN_FLIGHT);
+    if (recent(digest) || recent(nonceKey)) return reject(409, "duplicate request", "duplicate");
+    if (this.inflight.has(nonceKey)) return reject(409, ERR.IN_FLIGHT, "in_flight");
     this.inflight.add(nonceKey);
     try {
-      return await this.relayLocked(res, rr, digest, nonceKey, nowSec, reject);
+      return await this.relayLocked(res, rr, digest, nonceKey, nowSec, reject, outcome);
     } finally {
       this.inflight.delete(nonceKey);
     }
@@ -311,58 +388,78 @@ export class RelayServer {
     digest: Hex,
     nonceKey: string,
     nowSec: bigint,
-    reject: (code: number, error: string) => void,
+    reject: (code: number, error: string, o: Outcome) => void,
+    outcome: (o: Outcome) => void,
   ) {
     const w = rr.withdrawal;
 
     // Validation + simulation (estimateGas and eth_call). Nothing is broadcast here.
     let fee: bigint, gas: bigint;
+    const v0 = this.telemetry.clock();
     try {
       if ((await this.relayer.maxFeePerGas()) > this.cfg.maxFeePerGasCap) {
         this.counters.rejected++;
+        outcome("gas_price_high");
         res.setHeader("retry-after", "30");
         return this.json(res, 503, { ok: false, error: "network gas price above relayer cap, retry later" });
       }
       ({ fee, gas } = await this.relayer.validate(rr, nowSec));
-      if (gas > this.cfg.maxGas) return reject(422, `gas ${gas} above cap ${this.cfg.maxGas}`);
+      if (gas > this.cfg.maxGas) return reject(422, `gas ${gas} above cap ${this.cfg.maxGas}`, "gas_cap");
       const sponsored = !!rr.sponsor && rr.sponsor.integrator !== NO_SPONSOR.integrator;
-      if (!sponsored && fee > w.maxFee) return reject(422, "fee above signed maxFee");
+      if (!sponsored && fee > w.maxFee) return reject(422, "fee above signed maxFee", "fee_above_signed_max");
       // A relayer with a fee floor never works for free: an amount so small the fee rounds to 0 is refused.
-      if (!sponsored && fee === 0n && this.relayer.cfg.minFeeBps > 0n) return reject(422, `${ERR.AMOUNT_LOW}: fee rounds to 0`);
-      if (fee * 10_000n > w.amount * this.cfg.maxFeeBps) return reject(422, "fee above relayer cap");
+      if (!sponsored && fee === 0n && this.relayer.cfg.minFeeBps > 0n) return reject(422, `${ERR.AMOUNT_LOW}: fee rounds to 0`, "amount_low");
+      if (fee * 10_000n > w.amount * this.cfg.maxFeeBps) return reject(422, "fee above relayer cap", "fee_above_relayer_cap");
       await this.relayer.simulate(rr, fee);
     } catch (e) {
-      return reject(422, `rejected: ${shortErr(e)}`);
+      return reject(422, `rejected: ${shortErr(e)}`, "validation_failed");
+    } finally {
+      this.telemetry.latency("validate", this.telemetry.clock() - v0);
     }
     this.counters.accepted++;
+    const line = this.cfg.dryRun ? undefined : this.status; // a dry run never reaches the chain: nothing to track
+    if (line) {
+      line.begin(rr.pull.mode === Mode.DELEGATE ? "sweep" : "relay", digest, this.nowSec(), "request");
+      line.advance(digest, "requested", this.nowSec(), "request");
+      this.nonceKeys.set(digest, nonceKey);
+    }
     this.seen.set(digest, this.now());
     this.seen.set(nonceKey, this.now());
     if (this.seen.size > 5_000) for (const [k, t] of this.seen) if (this.now() - t > 10 * 60_000) this.seen.delete(k);
 
     if (this.cfg.dryRun) {
       this.counters.dryRun++;
+      outcome("dry_run");
       return this.json(res, 200, { ok: true, dryRun: true, fee, gas, withdrawal: digest });
     }
 
     // Live: sign a receipt, then send one transaction at a time.
     try {
       const result: { receipt: Receipt; signature: Hex; txHash: Hex } = await (this.chain = this.chain.catch(() => undefined).then(async () => {
-        const { receipt, signature } = await this.relayer.receipt(w, nowSec);
-        const txHash = await this.relayer.submit(rr, fee);
-        return { receipt, signature, txHash };
+        return this.telemetry.time("submit", async () => {
+          const { receipt, signature } = await this.relayer.receipt(w, nowSec);
+          const txHash = await this.relayer.submit(rr, fee);
+          return { receipt, signature, txHash };
+        });
       }));
       this.counters.submitted++;
+      line?.submitted(digest, result.txHash, this.nowSec(), "request");
       const sent = { fee, gas, withdrawal: digest, txHash: result.txHash, receipt: result.receipt, receiptSignature: result.signature };
-      if (!this.relayer.confirm) return this.json(res, 200, { ok: true, dryRun: false, confirmed: false, ...sent });
+      if (!this.relayer.confirm) {
+        outcome("sent");
+        return this.json(res, 200, { ok: true, dryRun: false, confirmed: false, ...sent });
+      }
+      const confirm = this.relayer.confirm.bind(this.relayer);
 
       // V1-REL-01: a mined receipt is not a success. viem's waitForTransactionReceipt returns reverted receipts
       // normally, so check status, check our Withdrawn event, and check that the fee really arrived.
       let out: RelayOutcome;
       try {
-        out = await this.relayer.confirm(result.txHash, rr, this.cfg.confirmTimeoutMs);
-      } catch (e) {
+        out = await this.telemetry.time("confirm", () => confirm(result.txHash, rr, this.cfg.confirmTimeoutMs));
+      } catch {
         this.counters.unconfirmed++;
-        console.error("[relay-server] unconfirmed", result.txHash, shortErr(e));
+        line?.onReceiptTimeout(digest, this.nowSec());
+        outcome("unconfirmed");
         return this.json(res, 202, { ok: true, dryRun: false, confirmed: false, pending: true, ...sent });
       }
       if (out.status !== "success" || !out.executed) {
@@ -377,30 +474,49 @@ export class RelayServer {
             rebuttalTx = await this.relayer.proveUnexecutable(rr);
           } catch (e) {
             stillExecutable = /StillExecutable|Executable\(\)/.test(shortErr(e));
-            console.error("[relay-server] rebuttal not sent", result.txHash, shortErr(e));
+            // No tx hash and no error text: a tx hash resolves to the stealth address on chain.
+            console.error("[relay-server] rebuttal not sent", stillExecutable ? "still executable" : errClass(e));
           }
         }
         if (stillExecutable) {
           this.seen.delete(digest);
           this.seen.delete(nonceKey);
+          // The withdrawal is still open: stuck and retryable, not failed (forward only, no step back to requested).
+          line?.onReceiptTimeout(digest, this.nowSec());
+        } else {
+          line?.advance(digest, "failed", this.nowSec(), "request", code);
         }
-        console.error("[relay-server]", code, result.txHash);
+        outcome(code === ERR.REVERTED ? "reverted" : "not_executed");
         return this.json(res, 502, { ok: false, error: code, retryable: stillExecutable, rebuttalTx, ...sent });
       }
       const sponsored = !!rr.sponsor && rr.sponsor.integrator !== NO_SPONSOR.integrator;
       if (!sponsored && out.feeReceived < fee) {
         this.counters.feeShort++;
-        console.error("[relay-server]", ERR.FEE_NOT_RECEIVED, result.txHash, String(out.feeReceived), "<", String(fee));
+        line?.advance(digest, "included", this.nowSec(), "request", result.txHash);
+        line?.advance(digest, "done", this.nowSec(), "request", ERR.FEE_NOT_RECEIVED);
+        outcome("fee_short");
         return this.json(res, 200, { ok: true, dryRun: false, confirmed: true, warning: ERR.FEE_NOT_RECEIVED, ...sent });
       }
+      line?.advance(digest, "included", this.nowSec(), "request", result.txHash);
+      line?.advance(digest, "done", this.nowSec(), "request");
+      outcome("confirmed");
       return this.json(res, 200, { ok: true, dryRun: false, confirmed: true, ...sent });
     } catch (e) {
       this.counters.failed++;
+      // Nothing reached the chain and the dedupe lock is released, so the client may retry: the line stays where it
+      // is (requested, or stuck after an earlier attempt) and is not marked failed.
+      outcome("submit_failed");
       this.seen.delete(digest);
       this.seen.delete(nonceKey);
       return this.json(res, 502, { ok: false, error: `submit failed: ${shortErr(e)}` });
     }
   }
+}
+
+/** Error class name only (for logs): never the message, which can echo calldata, addresses or signatures. */
+function errClass(e: unknown): string {
+  const n = (e as { name?: unknown })?.name;
+  return typeof n === "string" && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(n) ? n : "Error";
 }
 
 function shortErr(e: unknown): string {
@@ -423,5 +539,7 @@ export function fromRelayer(r: import("./relayer.js").Relayer): RelayerLike {
     balance: () => r.pub.getBalance({ address: r.address }),
     confirm: (h, q, t) => r.confirm(h, q, t),
     proveUnexecutable: (q) => r.proveUnexecutable(q),
+    executed: (d) => r.executed(d),
+    txState: (h) => r.txState(h),
   };
 }
