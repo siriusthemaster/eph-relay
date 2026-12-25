@@ -43,7 +43,9 @@ function request(over: Partial<Withdrawal> = {}, extra: Partial<RelayRequest> = 
 
 type Stub = { code?: Hex; gas?: bigint; estimateError?: Error; calls: { getCode: number; estimate: number } };
 
-function relayer(stub: Stub = { calls: { getCode: 0, estimate: 0 } }) {
+const sponsor = (maxChargeWei: bigint) => ({ ...NO_SPONSOR, integrator: "0x00000000000000000000000000000000000000dd" as const, maxChargeWei });
+
+function relayer(stub: Stub = { calls: { getCode: 0, estimate: 0 } }, config: RelayerConfig = cfg) {
   const pub = {
     async getCode() {
       stub.calls.getCode++;
@@ -60,7 +62,7 @@ function relayer(stub: Stub = { calls: { getCode: 0, estimate: 0 } }) {
   };
   const account = privateKeyToAccount(generatePrivateKey());
   const wallet = { account, chain: { id: 31337 } };
-  return new Relayer(pub as never, wallet as never, cfg);
+  return new Relayer(pub as never, wallet as never, config);
 }
 
 const newStub = (s: Omit<Stub, "calls"> = {}): Stub => ({ ...s, calls: { getCode: 0, estimate: 0 } });
@@ -114,9 +116,29 @@ test("validate: NO_SPONSOR counts as unsponsored", async () => {
 
 test("validate: a sponsored request charges no fee even with maxFee 0", async () => {
   const stub = newStub({ code: "0x", gas: 50_000n });
-  const sponsor = { ...NO_SPONSOR, integrator: "0x00000000000000000000000000000000000000dd" as const };
-  const r = await relayer(stub).validate(request({ maxFee: 0n }, { sponsor }), 0n);
+  const r = await relayer(stub).validate(request({ maxFee: 0n }, { sponsor: sponsor(100_000n) }), 0n);
   assert.deepEqual(r, { fee: 0n, gas: 60_000n });
+});
+
+// The stub node reports maxFeePerGas 2, so 50,000 gas costs 100,000 wei (headroom is not part of the cost).
+test("validate: a voucher cap one wei below the relay cost is refused", async () => {
+  const stub = newStub({ code: "0x", gas: 50_000n });
+  await assert.rejects(
+    relayer(stub).validate(request({ maxFee: 0n }, { sponsor: sponsor(99_999n) }), 0n),
+    /^Error: sponsor\.maxChargeWei 99999 below the relay cost 100000$/,
+  );
+});
+
+test("validate: a relayer without a fee floor accepts any voucher cap", async () => {
+  const stub = newStub({ code: "0x", gas: 50_000n });
+  const r = await relayer(stub, { ...cfg, minFeeBps: 0n }).validate(request({ maxFee: 0n }, { sponsor: sponsor(0n) }), 0n);
+  assert.deepEqual(r, { fee: 0n, gas: 60_000n });
+});
+
+test("validate: the voucher cap does not matter for an unsponsored request", async () => {
+  const stub = newStub({ code: "0x", gas: 50_000n });
+  const r = await relayer(stub).validate(request({}, { sponsor: NO_SPONSOR }), 0n);
+  assert.deepEqual(r, { fee: FLOOR, gas: 60_000n });
 });
 
 // validate: failed simulation

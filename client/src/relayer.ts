@@ -37,6 +37,8 @@ export function call(req: RelayRequest, fee: bigint) {
     : { functionName: "withdraw", args: [...base] };
 }
 
+const withHeadroom = (gas: bigint) => (gas * 12n) / 10n;
+
 export type RelayerConfig = {
   forwarder: Address;
   registry: Address;
@@ -87,12 +89,20 @@ export class Relayer {
     // ecrecover on a chain that activated it. Before activation the simulation still succeeds, so only a failed
     // simulation is turned into the clear error. The gas figure always comes from the simulation, never a constant.
     const cls = classifySignerCode(requireRpcCode(await this.pub.getCode({ address: w.stealth }), "eth_getCode"));
+    let est: { gas: bigint; maxFeePerGas: bigint };
     try {
-      return { fee, gas: await this.estimate(req, fee) };
+      est = await this.measure(req, fee);
     } catch (e) {
       if (!ecrecoverAllowed(cls)) throw new RestrictedSignerError(w.stealth, cls);
       throw e;
     }
+    // GasTank.settle pays at most sponsor.maxChargeWei and does not revert when the metered cost is higher, so the
+    // simulation cannot catch a cap below our cost. A relayer with a fee floor never works for free: check it here.
+    if (sponsored && this.cfg.minFeeBps > 0n) {
+      const cost = est.gas * est.maxFeePerGas;
+      if (req.sponsor!.maxChargeWei < cost) throw new Error(`sponsor.maxChargeWei ${req.sponsor!.maxChargeWei} below the relay cost ${cost}`);
+    }
+    return { fee, gas: withHeadroom(est.gas) };
   }
 
   /**
@@ -100,6 +110,11 @@ export class Relayer {
    * zero-price estimate is too low for sponsored withdrawals. Adds 20% headroom.
    */
   async estimate(req: RelayRequest, fee: bigint): Promise<bigint> {
+    return withHeadroom((await this.measure(req, fee)).gas);
+  }
+
+  /** Raw gas estimate, without headroom, and the max fee per gas it was made with. */
+  private async measure(req: RelayRequest, fee: bigint): Promise<{ gas: bigint; maxFeePerGas: bigint }> {
     const fees = await this.pub.estimateFeesPerGas();
     const gas = await this.pub.estimateContractGas({
       address: this.cfg.forwarder,
@@ -110,7 +125,7 @@ export class Relayer {
       maxFeePerGas: fees.maxFeePerGas,
       maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
     } as never);
-    return (gas * 12n) / 10n;
+    return { gas, maxFeePerGas: fees.maxFeePerGas };
   }
 
   /** Plain eth_call of the exact transaction `submit` would send. Throws on revert; nothing is broadcast. */
