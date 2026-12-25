@@ -9,6 +9,9 @@ via_ir = true
 optimizer_runs = 10000
 auto_detect_solc = true
 isolate = true
+# Off so `new <src contract>` in tests stays a plain CREATE; dynamic linking rewrites it to the
+# deployCode cheatcode, which Halmos does not support. Test-only, src artifacts are unchanged.
+dynamic_test_linking = false
 remappings = [
   "forge-std/=lib/forge-std/src/",
   "solmate/=lib/solmate/",

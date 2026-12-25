@@ -1,0 +1,8 @@
+# C-178 Echidna config for test/echidna/SinkPaddingEchidna.sol (local fuzzing only).
+#   echidna test/echidna/SinkPaddingEchidna.sol --contract SinkPaddingEchidna --config echidna.yaml
+testMode: property
+testLimit: 100000
+seqLen: 100
+shrinkLimit: 5000
+corpusDir: echidna-corpus
+cryticArgs: ["--foundry-compile-all"]
