@@ -7,6 +7,7 @@ import type { Hex } from "viem";
 import { Relayer, type RelayRequest, type RelayerConfig } from "../src/relayer.js";
 import { RestrictedSignerError } from "../src/signerClass.js";
 import { EMPTY_PULL, Mode, NO_SPONSOR, ZERO, type Withdrawal } from "../src/types.js";
+import { viemOps } from "../src/watcher.js";
 
 const cfg: RelayerConfig = {
   forwarder: "0x00000000000000000000000000000000000000f1",
@@ -131,3 +132,26 @@ test("validate: failed estimate on an ECDSA-disabled delegation becomes Restrict
   const stub = newStub({ code: `0xef0101${"11".repeat(20)}`, estimateError: new Error("execution reverted") });
   await assert.rejects(relayer(stub).validate(request(), 0n), (e) => e instanceof RestrictedSignerError && e.codeClass === "delegated-ecdsa-disabled");
 });
+
+// ---------------------------------------------------------------------------
+// Answering a challenge: the registry accepts a challenge when maxFee meets the on-chain policy, which can be lower
+// than this process' minFeeBps. Refusing to relay for the smaller fee would let the window run out and cost a slash.
+
+for (const [name, maxFee, want] of [
+  ["maxFee below the floor: relayed for maxFee", FLOOR / 5n, FLOOR / 5n],
+  ["maxFee equal to the floor: relayed for the floor", FLOOR, FLOOR],
+  ["maxFee above the floor: still only the floor", FLOOR * 10n, FLOOR],
+] as const) {
+  test(`challenge answer, ${name}`, async () => {
+    const r = relayer();
+    const sent: { nonce: bigint; fee: bigint }[] = [];
+    r.submit = async (req, fee) => {
+      sent.push({ nonce: req.withdrawal.nonce, fee });
+      return "0x01";
+    };
+    const w = withdrawal({ maxFee });
+    const ev = { digest: "0x02", relayer: r.address, withdrawal: w, stealthSig: "0x", pull: { ...EMPTY_PULL, mode: Mode.PERMIT }, blockNumber: 1n, txHash: "0x03" } as const;
+    assert.equal(await viemOps(r, ZERO).execute!(ev), "0x01");
+    assert.deepEqual(sent, [{ nonce: w.nonce, fee: want }]);
+  });
+}

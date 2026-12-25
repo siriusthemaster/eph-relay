@@ -77,6 +77,16 @@ export class Relayer {
     return fee;
   }
 
+  /**
+   * Fee for answering an on-chain challenge: the floor, or the signed maxFee when that is lower. The registry accepts
+   * a challenge on the on-chain policy's minFeeBps, which can be below this process' minFeeBps. Refusing to relay then
+   * would let the challenge window end and cost a slash, so the relayer takes the smaller fee instead of throwing.
+   */
+  challengeFee(w: Withdrawal): bigint {
+    const fee = (w.amount * this.cfg.minFeeBps) / 10_000n;
+    return fee < w.maxFee ? fee : w.maxFee;
+  }
+
   async validate(req: RelayRequest, nowSec: bigint): Promise<{ fee: bigint; gas: bigint }> {
     const w = req.withdrawal;
     if (nowSec > w.deadline) throw new Error("expired");
