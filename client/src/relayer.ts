@@ -9,6 +9,8 @@ import {
   type Transport,
   type WalletClient,
   type SignedAuthorization,
+  TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
 } from "viem";
 import { artifact } from "./abi.js";
 import { Mode, NO_SPONSOR, receiptTypes, type Pull, type Receipt, type Sponsor, type Withdrawal } from "./types.js";
@@ -176,6 +178,29 @@ export class Relayer {
       account: this.wallet.account,
     } as never);
     return this.wallet.writeContract(request as never);
+  }
+
+  /** C-217 recovery read: StealthForwarder.executedAt(digest) is set once the withdrawal ran. */
+  async executed(digest: Hex): Promise<boolean> {
+    const t = (await this.pub.readContract({ address: this.cfg.forwarder, abi: FWD, functionName: "executedAt", args: [digest] } as never)) as bigint;
+    return t !== 0n;
+  }
+
+  /** C-217 recovery read: receipt status, or `pending` while the node still has the tx, or `missing` (dropped). */
+  async txState(hash: Hex): Promise<"success" | "reverted" | "pending" | "missing"> {
+    // Only "not found" answers count; any other RPC error is thrown, so a flaky node never reads as a dropped tx.
+    try {
+      return (await this.pub.getTransactionReceipt({ hash })).status;
+    } catch (e) {
+      if (!(e instanceof TransactionReceiptNotFoundError)) throw e;
+    }
+    try {
+      await this.pub.getTransaction({ hash });
+      return "pending";
+    } catch (e) {
+      if (e instanceof TransactionNotFoundError) return "missing";
+      throw e;
+    }
   }
 
   async register(eph: Address, bond: bigint, metaHash: Hex) {

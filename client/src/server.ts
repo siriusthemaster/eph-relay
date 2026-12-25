@@ -5,7 +5,8 @@ import type { RelayRequest, RelayerConfig } from "./relayer.js";
 import { matchRoute } from "./route.js";
 import { BadRequest, parseRelayRequest } from "./schema.js";
 import { Telemetry, type Outcome } from "./telemetry.js";
-import { NO_SPONSOR, type Receipt } from "./types.js";
+import { Mode, NO_SPONSOR, type Receipt } from "./types.js";
+import { StatusLine, type RecoveryProbe } from "./statusLine.js";
 
 /** The slice of Relayer the server uses (the real Relayer satisfies it; tests pass a stub). */
 export interface RelayerLike {
@@ -27,6 +28,10 @@ export interface RelayerLike {
   confirm?(txHash: Hex, req: RelayRequest, timeoutMs: number): Promise<RelayOutcome>;
   /** RELAY-01 rebuttal for a receipted withdrawal that can no longer execute. Throws if it is still executable. */
   proveUnexecutable?(req: RelayRequest): Promise<Hex>;
+  /** C-217 recovery read: the forwarder executed this digest (executedAt != 0). Optional, like confirm. */
+  executed?(digest: Hex): Promise<boolean>;
+  /** C-217 recovery read: what the node knows about a tx hash (`missing`: no receipt and not in the pool). */
+  txState?(hash: Hex): Promise<"success" | "reverted" | "pending" | "missing">;
 }
 
 /** What the chain says about one relay tx. */
@@ -108,7 +113,41 @@ export class RelayServer {
     readonly now: () => number = Date.now,
     /** Latency and outcome telemetry, kept apart. No sink by default; scripts/serve.ts passes stderrSink. */
     readonly telemetry: Telemetry = new Telemetry(),
+    /**
+     * C-217: one forward-only status line per relay (kind `sweep` for an EIP-7702 delegate pull, `relay` otherwise),
+     * keyed by withdrawal digest, clock in unix seconds from `now`. Stuck checks and recovery run only on requests and
+     * status reads, never on a timer. Not passed: nothing changes.
+     */
+    readonly status?: StatusLine,
   ) {}
+
+  /** Nonce key of each tracked digest, so recovery can release the dedupe lock of a dropped relay. */
+  private nonceKeys = new Map<string, string>();
+
+  private nowSec(): number {
+    return Math.floor(this.now() / 1000);
+  }
+
+  /**
+   * Event-driven stuck-relay recovery (C-217): runs on POST /relay and GET /status only. Needs the optional
+   * executed and txState reads. A dropped or reverted relay whose withdrawal can still execute gets its dedupe
+   * lock released, so the client may post the same request again; an executed one is moved to done.
+   */
+  private async recoverStuck(): Promise<void> {
+    const r = this.relayer;
+    if (!this.status || !r.executed || !r.txState) return;
+    const probe: RecoveryProbe = { executed: (id) => r.executed!(id as Hex), tx: (h) => r.txState!(h as Hex) };
+    try {
+      for (const x of await this.status.recover(this.nowSec(), probe)) {
+        if (x.action !== "retryable" && x.action !== "reverted") continue;
+        this.seen.delete(x.id);
+        const k = this.nonceKeys.get(x.id);
+        if (k) this.seen.delete(k);
+      }
+    } catch {
+      /* RPC down: try again on the next event */
+    }
+  }
 
   listen(port: number, host = "127.0.0.1"): Promise<Server> {
     this.server = createServer((req, res) => void this.handle(req, res));
@@ -226,6 +265,10 @@ export class RelayServer {
         } catch {
           /* RPC down: still report the rest */
         }
+        if (this.status) {
+          this.status.onHealthRead(balanceWei !== null, this.nowSec());
+          await this.recoverStuck();
+        }
         return this.json(res, 200, {
           ok: true,
           dryRun: this.cfg.dryRun,
@@ -245,6 +288,8 @@ export class RelayServer {
           },
           counters: this.counters,
           telemetry: this.telemetry.snapshot(),
+          // Counts only: digests of pending withdrawals are not shown to anyone who can read /status.
+          ...(this.status ? { statusLine: this.status.counts() } : {}),
           uptimeSec: Math.floor((this.now() - this.startedAt) / 1000),
         });
       }
@@ -277,6 +322,10 @@ export class RelayServer {
   }
 
   private async relay(req: IncomingMessage, res: ServerResponse, outcome: (o: Outcome) => void) {
+    if (this.status) {
+      this.status.onRequest(this.nowSec());
+      await this.recoverStuck();
+    }
     if (this.limited(this.ip(req))) {
       this.counters.rateLimited++;
       outcome("rate_limited");
@@ -368,6 +417,12 @@ export class RelayServer {
       this.telemetry.latency("validate", this.telemetry.clock() - v0);
     }
     this.counters.accepted++;
+    const line = this.cfg.dryRun ? undefined : this.status; // a dry run never reaches the chain: nothing to track
+    if (line) {
+      line.begin(rr.pull.mode === Mode.DELEGATE ? "sweep" : "relay", digest, this.nowSec(), "request");
+      line.advance(digest, "requested", this.nowSec(), "request");
+      this.nonceKeys.set(digest, nonceKey);
+    }
     this.seen.set(digest, this.now());
     this.seen.set(nonceKey, this.now());
     if (this.seen.size > 5_000) for (const [k, t] of this.seen) if (this.now() - t > 10 * 60_000) this.seen.delete(k);
@@ -388,6 +443,7 @@ export class RelayServer {
         });
       }));
       this.counters.submitted++;
+      line?.submitted(digest, result.txHash, this.nowSec(), "request");
       const sent = { fee, gas, withdrawal: digest, txHash: result.txHash, receipt: result.receipt, receiptSignature: result.signature };
       if (!this.relayer.confirm) {
         outcome("sent");
@@ -402,6 +458,7 @@ export class RelayServer {
         out = await this.telemetry.time("confirm", () => confirm(result.txHash, rr, this.cfg.confirmTimeoutMs));
       } catch {
         this.counters.unconfirmed++;
+        line?.onReceiptTimeout(digest, this.nowSec());
         outcome("unconfirmed");
         return this.json(res, 202, { ok: true, dryRun: false, confirmed: false, pending: true, ...sent });
       }
@@ -424,6 +481,10 @@ export class RelayServer {
         if (stillExecutable) {
           this.seen.delete(digest);
           this.seen.delete(nonceKey);
+          // The withdrawal is still open: stuck and retryable, not failed (forward only, no step back to requested).
+          line?.onReceiptTimeout(digest, this.nowSec());
+        } else {
+          line?.advance(digest, "failed", this.nowSec(), "request", code);
         }
         outcome(code === ERR.REVERTED ? "reverted" : "not_executed");
         return this.json(res, 502, { ok: false, error: code, retryable: stillExecutable, rebuttalTx, ...sent });
@@ -431,13 +492,19 @@ export class RelayServer {
       const sponsored = !!rr.sponsor && rr.sponsor.integrator !== NO_SPONSOR.integrator;
       if (!sponsored && out.feeReceived < fee) {
         this.counters.feeShort++;
+        line?.advance(digest, "included", this.nowSec(), "request", result.txHash);
+        line?.advance(digest, "done", this.nowSec(), "request", ERR.FEE_NOT_RECEIVED);
         outcome("fee_short");
         return this.json(res, 200, { ok: true, dryRun: false, confirmed: true, warning: ERR.FEE_NOT_RECEIVED, ...sent });
       }
+      line?.advance(digest, "included", this.nowSec(), "request", result.txHash);
+      line?.advance(digest, "done", this.nowSec(), "request");
       outcome("confirmed");
       return this.json(res, 200, { ok: true, dryRun: false, confirmed: true, ...sent });
     } catch (e) {
       this.counters.failed++;
+      // Nothing reached the chain and the dedupe lock is released, so the client may retry: the line stays where it
+      // is (requested, or stuck after an earlier attempt) and is not marked failed.
       outcome("submit_failed");
       this.seen.delete(digest);
       this.seen.delete(nonceKey);
@@ -472,5 +539,7 @@ export function fromRelayer(r: import("./relayer.js").Relayer): RelayerLike {
     balance: () => r.pub.getBalance({ address: r.address }),
     confirm: (h, q, t) => r.confirm(h, q, t),
     proveUnexecutable: (q) => r.proveUnexecutable(q),
+    executed: (d) => r.executed(d),
+    txState: (h) => r.txState(h),
   };
 }
