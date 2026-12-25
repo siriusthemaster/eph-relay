@@ -94,6 +94,21 @@ export class StatusLine {
     return v;
   }
 
+  /**
+   * A tx for this item is known to have failed (for example the user's own wallet tx reverted) and the withdrawal or
+   * sweep can still be finished: moves the item forward to `stuck` and flags it retryable. Refused after a terminal
+   * state, and before any tx exists (a row with no tx is never pending).
+   */
+  markRetryable(id: string, at: number, source: EventSource = "direct", note?: string): Verdict {
+    const e = this.items.get(id);
+    if (!e) return "unknown";
+    if (TERMINAL.has(e.state)) return "terminal";
+    if (e.txHashes.length === 0) return "regression";
+    const v = this.advance(id, "stuck", at, source, note);
+    if (e.state === "stuck") e.retryable = true;
+    return v;
+  }
+
   get(id: string): Readonly<Entry> | undefined {
     return this.items.get(id);
   }
