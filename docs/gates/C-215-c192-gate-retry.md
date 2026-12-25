@@ -31,3 +31,23 @@ The gate rejects all four `test/halmos/*.t.sol` as mock only. Its import check a
 - `client` full `npm test` (earlier C-215 pass): 124/124 on rerun. On the first run 123/124: one timing failure in `anvil-launcher.test.ts`, not in telemetry. That test passed 3 of 3 times when run alone.
 
 No contract runtime code, `pins.json`, deployment script or deployment record was changed.
+
+## Rerun 25 Dec 2026 (after the red team runner fix)
+
+The owner approved fixing the red team import check, and the runner in eph-hq (`f34da289`) now accepts the named import form and strips comments before it scans for contracts. All four gates were rerun on this branch at `3b431ba`. No eph-relay code changed for the rerun. This section is the only change in the commit that adds it.
+
+| Gate | Verdict | Detail |
+|---|---|---|
+| Oracle | PASS | 3 checks run, 0 failed |
+| Formal | PASS | matrix coverage 4/4, 1 check run, 0 failed |
+| Chaos | PASS | 5/5 scenarios, including `static_eip7702_getcode_audit` |
+| Red team | PASS | `halmos_real_ok=true`. 3 of 4 halmos suites count as testing real contracts. `StealthClaimSymbolic` is still marked mock only because it has no `src/` import, as expected |
+
+Caveat: the red team verdict is the script default for `grok-bot`. No real review from another model family exists for C-192 or C-214 yet.
+
+Local checks, rerun 25 Dec 2026 on the committed tree (the unrelated uncommitted `test/halmos/BondFeeCapSymbolic.t.sol` edit was set aside):
+
+- `forge build`: OK.
+- `forge test`: 29 suites, 278 passed, 0 failed, 3 skipped (fork tests, `MAINNET_FORK_RPC_URL` not set).
+- `scripts/pins-check.sh`: `pins: OK`. `node --test scripts/pins.test.mjs`: 6 pass, 0 fail.
+- `client`: `npm run typecheck` clean. `npm test`: 124 pass, 0 fail.
