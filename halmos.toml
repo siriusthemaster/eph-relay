@@ -1,0 +1,6 @@
+# Halmos defaults for a bare `halmos --root .` run, kept in line with the halmos-symbolic CI job.
+# Only check_* symbolic properties run; Foundry invariant_* suites stay with forge, echidna and medusa,
+# because they rely on cheatcodes Halmos does not support (getBlockTimestamp, deployCode).
+[global]
+function = "check_"
+solver-timeout-assertion = "60s"

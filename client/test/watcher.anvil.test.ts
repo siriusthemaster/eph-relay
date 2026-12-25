@@ -4,12 +4,12 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createPublicClient, createTestClient, createWalletClient, defineChain, http, keccak256, parseEther, toHex, type Abi, type Address, type Hex, type PublicClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { artifact } from "../src/abi.js";
+import { startAnvil } from "./support/anvil.js";
 import { Relayer } from "../src/relayer.js";
 import { Mode, ZERO, type Withdrawal } from "../src/types.js";
 import { signPermitPull, signWithdrawal } from "../src/wallet.js";
@@ -18,15 +18,11 @@ import { ChallengeWatcher, viemOps } from "../src/watcher.js";
 const ANVIL = join(process.env.HOME ?? "", ".foundry/bin/anvil");
 
 test("watcher on anvil: rebuts a drained challenge and relays an executable one", { skip: !existsSync(ANVIL) && "anvil not installed", timeout: 120_000 }, async () => {
-  const PORT = 22545 + Math.floor(Math.random() * 1000); // distinct range from server.anvil.test.ts, which runs in parallel
-  const RPC = `http://127.0.0.1:${PORT}`;
+  const anvil = await startAnvil(ANVIL); // port 0 + "Listening on" line: no port collision, no readiness polling
+  const RPC = anvil.rpc;
   const chain = defineChain({ id: 31337, name: "anvil", nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [RPC] } } });
-  const anvil = spawn(ANVIL, ["--port", String(PORT), "--hardfork", "prague", "--silent"], { stdio: "ignore" });
   try {
     const pub = createPublicClient({ chain, transport: http(RPC) }) as PublicClient;
-    for (let i = 0; i < 100; i++) {
-      try { await pub.getChainId(); break; } catch { await new Promise((r) => setTimeout(r, 100)); }
-    }
     const t = createTestClient({ chain, mode: "anvil", transport: http(RPC) });
     const fresh = async (eth = "100") => {
       const a = privateKeyToAccount(generatePrivateKey());
@@ -109,6 +105,6 @@ test("watcher on anvil: rebuts a drained challenge and relays an executable one"
     // A second scan finds nothing new.
     assert.equal((await w.scanOnce()).length, 0);
   } finally {
-    anvil.kill();
+    await anvil.stop();
   }
 });
