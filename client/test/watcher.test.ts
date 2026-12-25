@@ -143,7 +143,7 @@ test("scan: lookback, chunking, one job per Challenged tx even when seen twice",
   assert.deepEqual(ranges, [[50n, 69n], [70n, 89n], [90n, 100n]]);
   head = 101n;
   assert.equal((await w.scanOnce()).length, 0);
-  assert.deepEqual(ranges.at(-1), [101n, 101n]);
+  assert.deepEqual(ranges.slice(3), [[69n, 88n], [89n, 101n]], "the last 32 blocks are read again");
   const out = await w.drain();
   assert.deepEqual([...out.values()], ["rebutted", "rebutted"]);
 });

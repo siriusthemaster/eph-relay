@@ -59,6 +59,12 @@ export type WatcherConfig = {
   pollMs: number;
   /** Blocks scanned back on start. Default covers CHALLENGE_WINDOW_MAX (1 h) + LATE_GRACE on mainnet twice over. */
   lookbackBlocks: bigint;
+  /**
+   * Newest blocks read again on every scan. A node behind the reported head answers getLogs with an empty list instead
+   * of an error, and a reorg can move a Challenged tx into a block that was already scanned; either would hide a
+   * challenge for good if each block were read once. Repeated logs are dropped by key().
+   */
+  rescanBlocks: bigint;
   /** Largest block range per getLogs call (public RPCs cap this). */
   chunkBlocks: bigint;
   /** Gas safety: never send proveUnexecutable with a higher gas limit than this. */
@@ -83,6 +89,7 @@ export type WatcherConfig = {
 export const DEFAULT_WATCHER_CONFIG: WatcherConfig = {
   pollMs: 4_000,
   lookbackBlocks: 600n,
+  rescanBlocks: 32n,
   chunkBlocks: 500n,
   maxGas: 2_000_000n,
   gasHeadroomPct: 50n,
@@ -133,6 +140,7 @@ export class ChallengeWatcher {
   async scanOnce(): Promise<string[]> {
     const head = await this.ops.blockNumber();
     if (this.next < 0n) this.next = head > this.cfg.lookbackBlocks ? head - this.cfg.lookbackBlocks : 0n;
+    const first = this.next;
     const started: string[] = [];
     while (this.next <= head) {
       const to = this.next + this.cfg.chunkBlocks - 1n < head ? this.next + this.cfg.chunkBlocks - 1n : head;
@@ -151,6 +159,9 @@ export class ChallengeWatcher {
       }
       this.next = to + 1n;
     }
+    // Only after a complete scan: a failed range must be retried from where it failed.
+    const back = head + 1n - this.cfg.rescanBlocks;
+    this.next = back > first ? back : first;
     return started;
   }
 
@@ -191,12 +202,22 @@ export class ChallengeWatcher {
     let attempt = 0;
     let bump = 1n;
     let giveUpAt: bigint | undefined;
+    let unseenUntil: bigint | undefined;
     for (;;) {
       if (this.stopped) return "stopped";
       try {
         const st = await this.ops.status(ev);
         if (st.executed) return "executed";
         if (st.rebutted) return "rebutted";
+        if (st.challengedAt === 0n) {
+          // We hold the event, so the node that answered is behind it, or a reorg dropped it and may mine it again.
+          // 0 is not a time: a deadline computed from it is long past and would close a live challenge as expired.
+          const seen = await this.ops.now();
+          unseenUntil ??= await this.ops.giveUpAt(ev, seen);
+          if (seen > unseenUntil) return "expired";
+          await this.cfg.sleep(this.cfg.pollMs);
+          continue;
+        }
         giveUpAt ??= await this.ops.giveUpAt(ev, st.challengedAt);
         const now = await this.ops.now();
         if (now > giveUpAt) return "expired";
