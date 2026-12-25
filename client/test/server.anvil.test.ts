@@ -11,8 +11,8 @@ import { createPublicClient, createTestClient, createWalletClient, defineChain, 
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { artifact } from "../src/abi.js";
 import { Relayer } from "../src/relayer.js";
-import { Mode, ZERO, type Withdrawal } from "../src/types.js";
-import { signPermitPull, signWithdrawal } from "../src/wallet.js";
+import { Mode, ZERO, voucherTypes, type Sponsor, type Withdrawal } from "../src/types.js";
+import { signPermitPull, signWithdrawal, withdrawalDigest } from "../src/wallet.js";
 import { RelayServer, DEFAULTS, fromRelayer } from "../src/server.js";
 
 const ANVIL = join(process.env.HOME ?? "", ".foundry/bin/anvil");
@@ -122,6 +122,43 @@ test("http server on anvil: dry run simulates only, live relays, bad signature i
       assert.equal((await pub.waitForTransactionReceipt({ hash: j.txHash })).status, "success");
       assert.equal(await balance(dry.w.recipient), dry.w.amount - (dry.w.amount * 50n) / 10_000n);
       assert.equal((await post(u, dry.json)).status, 409);
+    });
+
+    // Sponsored: the relayer takes no token fee, so the voucher cap must cover the gas it spends.
+    const integrator = await fresh();
+    const sponsored = async (maxChargeWei: bigint) => {
+      const m = await mk();
+      const sp: Sponsor = { integrator: integrator.address, maxChargeWei, maxGasPrice: 10n ** 12n, payIn: 0, deadline: (await now()) + 3600n, signature: "0x" };
+      sp.signature = await integrator.signTypedData({
+        domain: { name: "ephemeral GasTank", version: "1", chainId: chain.id, verifyingContract: tank.address },
+        types: voucherTypes, primaryType: "Voucher",
+        message: { ...sp, withdrawal: withdrawalDigest(chain.id, fwd.address, m.w) },
+      });
+      return { w: m.w, json: { ...m.json, sponsor: { ...sp, maxChargeWei: String(sp.maxChargeWei), maxGasPrice: String(sp.maxGasPrice), deadline: String(sp.deadline) } } };
+    };
+    const owed = () => read(tank.address, tank.abi, "owedEth", [relayerAcct.address]) as Promise<bigint>;
+    await run(false, async (u) => {
+      const eth = await pub.getBalance({ address: relayerAcct.address });
+      const low = await sponsored(0n);
+      const rl = await post(u, low.json);
+      const jl = (await rl.json()) as any;
+      assert.equal(rl.status, 422, JSON.stringify(jl));
+      assert.match(jl.error, /maxChargeWei 0 below the relay cost/);
+      assert.equal(await balance(low.w.recipient), 0n);
+      assert.equal(await pub.getBalance({ address: relayerAcct.address }), eth, "no gas spent");
+
+      const live = await send(gov, params.address, params.abi, "queue", [5, 0, ZERO, 0n, "0x" + "00".repeat(32)]);
+      await t.increaseTime({ seconds: 2 * 86400 });
+      await t.mine({ blocks: 1 });
+      await send(challenger, params.address, params.abi, "execute", [live.logs[0]!.topics[1] as Hex]);
+      await pub.waitForTransactionReceipt({ hash: await walletOf(integrator).writeContract({ address: tank.address, abi: tank.abi, functionName: "depositEth", args: [integrator.address], value: parseEther("1") } as never) });
+      const good = await sponsored(parseEther("0.01"));
+      const r = await post(u, good.json);
+      const j = (await r.json()) as any;
+      assert.equal(r.status, 200, JSON.stringify(j));
+      assert.equal(j.confirmed, true);
+      assert.equal(await balance(good.w.recipient), good.w.amount);
+      assert.ok((await owed()) > 0n, "the tank owes the relayer for the gas");
     });
   } finally {
     anvil.kill();

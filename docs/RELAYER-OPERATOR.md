@@ -107,6 +107,8 @@ Endpoints (`client/src/server.ts`):
 - `POST /relay`: a JSON relay request (`content-type: application/json`). In dry run it answers with the fee, gas
   and withdrawal digest. Live, it signs a receipt, sends one transaction at a time, waits for the mined receipt
   up to `CONFIRM_TIMEOUT_SEC` and reports `confirmed`, or 202 with `pending: true` when no receipt arrived in time.
+  A sponsored request is refused with 422 when `sponsor.maxChargeWei` is below the estimated gas times the current
+  max fee per gas, because the tank never pays more than that cap. This check is off when `MIN_FEE_BPS` is `0`.
 - Anything else: 404. Non-POST on `/relay`: 405.
 
 Node HTTP timeouts are fixed in `RelayServer.listen`: request 15 s, headers 10 s, keep-alive 5 s.
