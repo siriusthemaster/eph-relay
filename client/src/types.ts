@@ -40,7 +40,7 @@ export type Sponsor = {
   signature: Hex;
 };
 
-export type Receipt = { relayer: Address; withdrawal: Hex; relayBy: bigint; pullHash?: Hex };
+export type Receipt = { relayer: Address; withdrawal: Hex; relayBy: bigint; pullHash: Hex };
 
 export const ZERO: Address = "0x0000000000000000000000000000000000000000";
 export const EMPTY_PULL: Omit<Pull, "mode"> = {

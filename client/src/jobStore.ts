@@ -54,6 +54,8 @@ export type SerializedReceipt = {
   relayer: Address;
   withdrawal: Hex;
   relayBy: string;
+  /** HIGH-01 commitment. Optional only so job files written before this field existed still load. */
+  pullHash?: Hex;
 };
 
 export type SerializedRelayRequest = {
@@ -120,7 +122,14 @@ export function serializeReceipt(r: Receipt): SerializedReceipt {
     relayer: r.relayer,
     withdrawal: r.withdrawal,
     relayBy: r.relayBy.toString(),
+    ...(r.pullHash ? { pullHash: r.pullHash } : {}),
   };
+}
+
+/** Inverse of serializeReceipt. Returns undefined for a legacy receipt without pullHash. */
+export function deserializeReceipt(r: SerializedReceipt): Receipt | undefined {
+  if (!r.pullHash) return undefined;
+  return { relayer: r.relayer, withdrawal: r.withdrawal, relayBy: BigInt(r.relayBy), pullHash: r.pullHash };
 }
 
 export function serializeRelayRequest(rr: RelayRequest): SerializedRelayRequest {

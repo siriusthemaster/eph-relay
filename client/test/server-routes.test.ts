@@ -16,7 +16,7 @@ function stub() {
     validate: async () => (calls.validate++, { fee: 1n, gas: 1n }),
     simulate: async () => void calls.simulate++,
     submit: async () => (calls.submit++, `0x${"ab".repeat(32)}` as Hex),
-    receipt: async () => (calls.receipt++, { receipt: { relayer: A(0xabc), withdrawal: `0x${"11".repeat(32)}` as Hex, relayBy: 1n }, signature: "0x1234" as Hex }),
+    receipt: async (_w, _n, pullHash) => (calls.receipt++, { receipt: { relayer: A(0xabc), withdrawal: `0x${"11".repeat(32)}` as Hex, relayBy: 1n, pullHash }, signature: "0x1234" as Hex }),
     digest: () => `0x${"11".repeat(32)}` as Hex,
     maxFeePerGas: async () => 1n,
     balance: async () => (calls.balance++, 1n),

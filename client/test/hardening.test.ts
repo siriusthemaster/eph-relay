@@ -35,7 +35,7 @@ function stub(over: Partial<RelayerLike> = {}) {
     validate: async (q: RelayRequest) => (calls.validate++, { fee: (q.withdrawal.amount * 50n) / 10_000n, gas: 300_000n }),
     simulate: async () => undefined,
     submit: async () => (calls.submit++, TX),
-    receipt: async () => (calls.receipt++, { receipt: { relayer: A(0xabc), withdrawal: H32, relayBy: 1n }, signature: "0x1234" as Hex }),
+    receipt: async (_w, _n, pullHash) => (calls.receipt++, { receipt: { relayer: A(0xabc), withdrawal: H32, relayBy: 1n, pullHash }, signature: "0x1234" as Hex }),
     // digest covers the whole withdrawal, so a different maxFee gives a different digest
     digest: (w) => ("0x" + (w.nonce * 1_000_000n + w.maxFee).toString(16).padStart(64, "0")) as Hex,
     maxFeePerGas: async () => 1_000_000_000n,

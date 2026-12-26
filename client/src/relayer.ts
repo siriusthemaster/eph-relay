@@ -3,7 +3,9 @@ import {
   decodeEventLog,
   type Address,
   type Chain,
+  encodeAbiParameters,
   encodeFunctionData,
+  keccak256,
   type Hex,
   type PublicClient,
   type Transport,
@@ -29,6 +31,46 @@ export type RelayRequest = {
   /** Set for a withdrawal into a sink (for example a Privacy Pools deposit, see pool.ts). Uses withdrawToSink. */
   sink?: { address: Address; params: Hex };
 };
+
+/**
+ * HIGH-01: the commitment the registry stores in Receipt.pullHash, keccak256(abi.encode(stealthSig, pull)).
+ * Pull has a dynamic member (permit2Signature), so the struct is encoded as a dynamic tuple, exactly as
+ * Solidity abi.encode does for (bytes, StealthForwarder.Pull).
+ */
+export const PULL_TUPLE = {
+  type: "tuple",
+  components: [
+    { name: "mode", type: "uint8" },
+    { name: "permitDeadline", type: "uint256" },
+    { name: "v", type: "uint8" },
+    { name: "r", type: "bytes32" },
+    { name: "s", type: "bytes32" },
+    { name: "permit2Nonce", type: "uint256" },
+    { name: "permit2Deadline", type: "uint256" },
+    { name: "permit2Signature", type: "bytes" },
+  ],
+} as const;
+
+export function pullHashOf(stealthSig: Hex, pull: Pull): Hex {
+  return keccak256(
+    encodeAbiParameters(
+      [{ type: "bytes" }, PULL_TUPLE],
+      [
+        stealthSig,
+        {
+          mode: pull.mode,
+          permitDeadline: pull.permitDeadline,
+          v: pull.v,
+          r: pull.r,
+          s: pull.s,
+          permit2Nonce: pull.permit2Nonce,
+          permit2Deadline: pull.permit2Deadline,
+          permit2Signature: pull.permit2Signature,
+        },
+      ],
+    ),
+  );
+}
 
 export function call(req: RelayRequest, fee: bigint) {
   const base = [req.withdrawal, req.stealthSig, req.pull, fee, req.sponsor ?? NO_SPONSOR] as const;
@@ -149,9 +191,15 @@ export class Relayer {
     } as never);
   }
 
-  /** Signs a Receipt: a promise, backed by the bond, to execute by relayBy. */
-  async receipt(w: Withdrawal, nowSec: bigint, pullHash: Hex = "0x0000000000000000000000000000000000000000000000000000000000000000"): Promise<{ receipt: Receipt; signature: Hex }> {
-    const receipt = { relayer: this.address, withdrawal: this.digest(w), relayBy: nowSec + this.cfg.receiptWindow, pullHash };
+  /**
+   * Signs a Receipt: a promise, backed by the bond, to execute by relayBy.
+   * HIGH-01: pullHash commits to the exact (stealthSig, pull) the relayer was given (see pullHashOf), so the
+   * relayer can later rebut with proveReceiptUnexecutable if that exact pull stops working. There is no default:
+   * a zero pullHash could never be matched by any (stealthSig, pull) and would leave the bond open to slashLate.
+   */
+  async receipt(w: Withdrawal, nowSec: bigint, pullHash: Hex): Promise<{ receipt: Receipt; signature: Hex }> {
+    if (!/^0x[0-9a-fA-F]{64}$/.test(pullHash)) throw new Error("receipt: pullHash must be bytes32");
+    const receipt: Receipt = { relayer: this.address, withdrawal: this.digest(w), relayBy: nowSec + this.cfg.receiptWindow, pullHash };
     const signature = await this.wallet.signTypedData({
       domain: { name: "ephemeral RelayerRegistry", version: "1", chainId: this.wallet.chain.id, verifyingContract: this.cfg.registry },
       types: receiptTypes,
@@ -199,6 +247,26 @@ export class Relayer {
       abi: REG,
       functionName: "proveUnexecutable",
       args,
+      account: this.wallet.account,
+    } as never);
+    return this.wallet.writeContract(request as never);
+  }
+
+  /**
+   * HIGH-01: rebut a signed Receipt when the exact (stealthSig, pull) committed in receipt.pullHash can no longer
+   * execute (permit nonce bumped, Permit2 cancelled, delegation cleared) even though the stealth balance is intact.
+   * Records pullExcusedAt so slashLate cannot grief-slash the bond. Simulates first: StillExecutable means the pull
+   * still works (execute it instead), ChallengeMismatch means the request does not match the committed pullHash.
+   */
+  async proveReceiptUnexecutable(receipt: Receipt, receiptSignature: Hex, req: RelayRequest): Promise<Hex> {
+    if (!receipt.pullHash) throw new Error("proveReceiptUnexecutable: receipt has no pullHash");
+    const rc = { relayer: receipt.relayer, withdrawal: receipt.withdrawal, relayBy: receipt.relayBy, pullHash: receipt.pullHash };
+    const { request } = await this.pub.simulateContract({
+      address: this.cfg.registry,
+      abi: REG,
+      functionName: "proveReceiptUnexecutable",
+
+      args: [rc, receiptSignature, req.withdrawal, req.stealthSig, req.pull],
       account: this.wallet.account,
     } as never);
     return this.wallet.writeContract(request as never);
