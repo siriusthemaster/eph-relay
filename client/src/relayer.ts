@@ -150,8 +150,8 @@ export class Relayer {
   }
 
   /** Signs a Receipt: a promise, backed by the bond, to execute by relayBy. */
-  async receipt(w: Withdrawal, nowSec: bigint): Promise<{ receipt: Receipt; signature: Hex }> {
-    const receipt: Receipt = { relayer: this.address, withdrawal: this.digest(w), relayBy: nowSec + this.cfg.receiptWindow };
+  async receipt(w: Withdrawal, nowSec: bigint, pullHash: Hex = "0x0000000000000000000000000000000000000000000000000000000000000000"): Promise<{ receipt: Receipt; signature: Hex }> {
+    const receipt: Receipt = { relayer: this.address, withdrawal: this.digest(w), relayBy: nowSec + this.cfg.receiptWindow, pullHash };
     const signature = await this.wallet.signTypedData({
       domain: { name: "ephemeral RelayerRegistry", version: "1", chainId: this.wallet.chain.id, verifyingContract: this.cfg.registry },
       types: receiptTypes,

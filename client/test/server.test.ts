@@ -158,3 +158,55 @@ test("schema: authorization only with DELEGATE, parsed types", () => {
   assert.throws(() => parseRelayRequest(body({}, { deadline: "18446744073709551616" })), BadRequest);
   assert.throws(() => parseRelayRequest(body({ pull: { ...body().pull, mode: 3 } })), BadRequest);
 });
+
+test("MED-02: forged leftmost X-Forwarded-For cannot bypass rate limit; /status is rate-limited and caches balance()", async () => {
+  await run({ trustProxy: true, rateLimit: { max: 1, windowMs: 60_000 } }, stub(), async (u) => {
+    // Attacker spoofs leftmost hop while proxy appends real IP 9.9.9.9 on the right.
+    assert.equal((await post(u, body({}, { nonce: "1" }), { "x-forwarded-for": "1.1.1.1, 9.9.9.9" })).status, 200);
+    assert.equal((await post(u, body({}, { nonce: "2" }), { "x-forwarded-for": "2.2.2.2, 9.9.9.9" })).status, 429);
+    // cf-connecting-ip takes precedence when behind Cloudflare.
+    assert.equal((await post(u, body({}, { nonce: "3" }), { "cf-connecting-ip": "8.8.8.8", "x-forwarded-for": "9.9.9.9" })).status, 200);
+    assert.equal((await post(u, body({}, { nonce: "4" }), { "cf-connecting-ip": "8.8.8.8", "x-forwarded-for": "7.7.7.7" })).status, 429);
+  });
+
+  let balanceCalls = 0;
+  const s = stub({ balance: async () => { balanceCalls++; return 12345n; } });
+  await run({ rateLimit: { max: 3, windowMs: 60_000 }, statusBalanceCacheMs: 30_000 }, s, async (u) => {
+    assert.equal((await fetch(`${u}/status`)).status, 200);
+    assert.equal((await fetch(`${u}/status`)).status, 200);
+    assert.equal((await fetch(`${u}/status`)).status, 200);
+    assert.equal(balanceCalls, 1, "balance() must be cached across /status calls within TTL");
+    assert.equal((await fetch(`${u}/status`)).status, 429, "/status must enforce rate limit");
+  });
+});
+
+test("MED-01: RelayServer serializes proveUnexecutable() with submit() through this.chain", async () => {
+  let activeWrites = 0;
+  let maxConcurrent = 0;
+  const s = stub({
+    submit: async () => {
+      activeWrites++;
+      maxConcurrent = Math.max(maxConcurrent, activeWrites);
+      await new Promise((r) => setTimeout(r, 25));
+      activeWrites--;
+      return H32;
+    },
+    confirm: async () => ({ status: "reverted" as const, executed: false, feeReceived: 0n }),
+    proveUnexecutable: async () => {
+      activeWrites++;
+      maxConcurrent = Math.max(maxConcurrent, activeWrites);
+      await new Promise((r) => setTimeout(r, 25));
+      activeWrites--;
+      return H32;
+    },
+  });
+  await run({ dryRun: false, rateLimit: { max: 10, windowMs: 60_000 } }, s, async (u) => {
+    const [r1, r2] = await Promise.all([
+      post(u, body({}, { nonce: "101" })),
+      post(u, body({}, { nonce: "102" })),
+    ]);
+    assert.equal(r1.status, 502);
+    assert.equal(r2.status, 502);
+    assert.equal(maxConcurrent, 1, "submit() and proveUnexecutable() must never overlap on the same EOA");
+  });
+});

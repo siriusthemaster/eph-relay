@@ -41,10 +41,11 @@ contract RelayerRegistry is EIP712 {
         address relayer;
         bytes32 withdrawal;
         uint64 relayBy;
+        bytes32 pullHash; // keccak256(abi.encode(stealthSig, pull))
     }
 
     bytes32 public constant RECEIPT_TYPEHASH =
-        keccak256("Receipt(address relayer,bytes32 withdrawal,uint64 relayBy)");
+        keccak256("Receipt(address relayer,bytes32 withdrawal,uint64 relayBy,bytes32 pullHash)");
 
     address public immutable eph;
     RelayerParams public immutable params;
@@ -64,6 +65,10 @@ contract RelayerRegistry is EIP712 {
     ///         Receipt whose relayBy + LATE_GRACE is at or after this time. Clients must not accept a new Receipt
     ///         for a withdrawal that already has an excuse; they read this mapping before trusting one.
     mapping(bytes32 => mapping(address => uint64)) public excusedAt;
+    /// @notice First time the relayer proved the exact (stealthSig, pull) committed in Receipt.pullHash could not
+    ///         execute. Keyed by pullHash so a dishonest relayer cannot excuse a real Receipt by self-signing a
+    ///         second Receipt with a garbage pullHash.
+    mapping(bytes32 => mapping(address => mapping(bytes32 => uint64))) public pullExcusedAt;
 
 
     event Registered(address indexed relayer, address signer, uint256 bond, bytes32 metaHash);
@@ -173,7 +178,7 @@ contract RelayerRegistry is EIP712 {
     // ------------------------------------------------------------------ fault 1: broken receipt
 
     function hashReceipt(Receipt calldata rc) public view returns (bytes32) {
-        return _hashTyped(keccak256(abi.encode(RECEIPT_TYPEHASH, rc.relayer, rc.withdrawal, rc.relayBy)));
+        return _hashTyped(keccak256(abi.encode(RECEIPT_TYPEHASH, rc.relayer, rc.withdrawal, rc.relayBy, rc.pullHash)));
     }
 
     /// @notice Prove a relayer broke its Receipt: the withdrawal ran later than relayBy + LATE_GRACE, or ran only
@@ -184,7 +189,9 @@ contract RelayerRegistry is EIP712 {
         if (ECDSA.recover(hashReceipt(rc), relayerSig) != r.signer) revert BadReceipt();
         _checkLate(rc.withdrawal, rc.relayer, rc.relayBy);
         uint64 ex = excusedAt[rc.withdrawal][rc.relayer];
-        if (ex != 0 && ex <= uint256(rc.relayBy) + params.get(RelayerParams.Param.LATE_GRACE)) revert Rebuttal();
+        uint64 pex = pullExcusedAt[rc.withdrawal][rc.relayer][rc.pullHash];
+        uint256 graceDeadline = uint256(rc.relayBy) + params.get(RelayerParams.Param.LATE_GRACE);
+        if ((ex != 0 && ex <= graceDeadline) || (pex != 0 && pex <= graceDeadline)) revert Rebuttal();
         _slashLiveness(rc.relayer, rc.withdrawal);
     }
 
@@ -259,6 +266,36 @@ contract RelayerRegistry is EIP712 {
         }
         if (!done) revert StillExecutable();
         emit Rebutted(digest, relayer, unfunded, open);
+    }
+
+    /// @notice Rebut a signed Receipt by proving the exact (stealthSig, pull) committed in rc.pullHash cannot
+    ///         execute right now (e.g. permit nonce bumped, Permit2 cancelled, or EIP-7702 delegation cleared while
+    ///         the stealth balance stayed intact). Records pullExcusedAt[digest][rc.relayer][rc.pullHash] so
+    ///         slashLate() cannot grief-slash an honest relayer.
+    function proveReceiptUnexecutable(
+        Receipt calldata rc,
+        bytes calldata relayerSig,
+        StealthForwarder.Withdrawal calldata w,
+        bytes calldata stealthSig,
+        StealthForwarder.Pull calldata pull
+    ) external {
+        Relayer storage r = relayers[rc.relayer];
+        if (!r.registered) revert NotRegistered();
+        if (ECDSA.recover(hashReceipt(rc), relayerSig) != r.signer) revert BadReceipt();
+        bytes32 digest = forwarder.hashWithdrawal(w);
+        if (digest != rc.withdrawal) revert BadReceipt();
+        if (forwarder.executedAt(digest) != 0) revert AlreadyExecuted();
+        if (keccak256(abi.encode(stealthSig, pull)) != rc.pullHash) revert ChallengeMismatch();
+        bool unfunded = !_funded(w);
+        bool unexecutable = unfunded || !_probe(rc.relayer, w, stealthSig, pull);
+        if (!unexecutable) revert StillExecutable();
+        if (unfunded && excusedAt[digest][rc.relayer] == 0) {
+            excusedAt[digest][rc.relayer] = uint64(block.timestamp);
+        }
+        if (pullExcusedAt[digest][rc.relayer][rc.pullHash] == 0) {
+            pullExcusedAt[digest][rc.relayer][rc.pullHash] = uint64(block.timestamp);
+        }
+        emit Rebutted(digest, rc.relayer, unfunded, false);
     }
 
     function slashCensored(bytes32 digest, address relayer) external {

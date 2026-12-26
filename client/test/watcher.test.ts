@@ -168,3 +168,23 @@ test("start/stop loop survives scan errors", async () => {
   await w.stop();
   assert.equal([...w.outcomes.values()][0], "rebutted");
 });
+
+test("MED-01: concurrent challenges serialize sendProve() transactions to avoid EOA nonce collisions", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const f = fake({
+    logs: [ev(10, 95n), ev(11, 96n), ev(12, 97n)],
+    sendProve: async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight--;
+      return ("0x" + "ab".repeat(32)) as Hex;
+    },
+  });
+  const w = new ChallengeWatcher(f, cfg(f, { lookbackBlocks: 10n }));
+  assert.equal((await w.scanOnce()).length, 3);
+  const out = await w.drain();
+  assert.deepEqual([...out.values()], ["rebutted", "rebutted", "rebutted"]);
+  assert.equal(maxInFlight, 1, "sendProve must run single-flight across concurrent challenges");
+});

@@ -122,12 +122,16 @@ contract PPForwarder is IForwarder {
 contract PrivacyPoolsSink is CloneSink {
     address public immutable ENTRYPOINT;
 
+    error BadParams();
+
     constructor(address entrypoint) CloneSink(address(new PPForwarder())) {
         ENTRYPOINT = entrypoint;
     }
 
     function _args(bytes calldata params) internal view override returns (bytes memory) {
+        if (params.length != 64) revert BadParams();
         (uint256 pre, address recovery) = abi.decode(params, (uint256, address));
+        if (recovery == address(0)) revert BadParams();
         return abi.encodePacked(address(this), ENTRYPOINT, pre, recovery);
     }
 }

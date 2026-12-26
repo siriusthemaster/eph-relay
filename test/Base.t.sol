@@ -218,7 +218,19 @@ abstract contract Base is Test {
         view
         returns (RelayerRegistry.Receipt memory rc, bytes memory sig)
     {
-        rc = RelayerRegistry.Receipt(r, digest, relayBy);
+        rc = RelayerRegistry.Receipt(r, digest, relayBy, bytes32(0));
+        sig = _sign(pk, registry.hashReceipt(rc));
+    }
+
+    function _receiptWithPull(
+        address r,
+        uint256 pk,
+        bytes32 digest,
+        uint64 relayBy,
+        bytes memory stealthSig,
+        StealthForwarder.Pull memory pull
+    ) internal view returns (RelayerRegistry.Receipt memory rc, bytes memory sig) {
+        rc = RelayerRegistry.Receipt(r, digest, relayBy, keccak256(abi.encode(stealthSig, pull)));
         sig = _sign(pk, registry.hashReceipt(rc));
     }
 

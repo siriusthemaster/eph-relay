@@ -118,6 +118,14 @@ export class ChallengeWatcher {
   readonly cfg: WatcherConfig;
   private next = -1n;
   private readonly jobs = new Map<string, Promise<Outcome>>();
+  private txChain: Promise<unknown> = Promise.resolve();
+
+  /** Serializes on-chain writes (sendProve / execute) so concurrent challenge jobs never collide on EOA nonces. */
+  private enqueueTx<T>(fn: () => Promise<T>): Promise<T> {
+    const p = this.txChain.catch(() => undefined).then(fn);
+    this.txChain = p;
+    return p;
+  }
   readonly outcomes = new Map<string, Outcome>();
   private stopped = false;
   private loop?: Promise<void>;
@@ -234,9 +242,12 @@ export class ChallengeWatcher {
           }
           if (name === "StillExecutable") {
             if (this.cfg.executeWhenExecutable && this.ops.execute) {
-              const h = await this.ops.execute(ev);
-              if ((await this.ops.waitReceipt(h)) === "success") return "executed";
-              this.cfg.log("warn", "relay of challenged withdrawal reverted, re-checking", { tx: h });
+              const status = await this.enqueueTx(async () => {
+                const h = await this.ops.execute!(ev);
+                return { h, s: await this.ops.waitReceipt(h) };
+              });
+              if (status.s === "success") return "executed";
+              this.cfg.log("warn", "relay of challenged withdrawal reverted, re-checking", { tx: status.h });
             }
             await this.cfg.sleep(this.cfg.pollMs); // re-check: it becomes provable the moment it stops being executable
             continue;
@@ -266,9 +277,12 @@ export class ChallengeWatcher {
           await this.cfg.sleep(this.backoff(attempt));
           continue;
         }
-        const hash = await this.ops.sendProve(ev, gas, fee);
-        this.cfg.log("info", "proveUnexecutable sent", { tx: hash, gas: gas.toString() });
-        if ((await this.ops.waitReceipt(hash)) === "success") return "rebutted";
+        const { hash, status } = await this.enqueueTx(async () => {
+          const h = await this.ops.sendProve(ev, gas, fee);
+          this.cfg.log("info", "proveUnexecutable sent", { tx: h, gas: gas.toString() });
+          return { hash: h, status: await this.ops.waitReceipt(h) };
+        });
+        if (status === "success") return "rebutted";
         // Most likely the probe gas guard (ProbeGas) or a race; double the gas, up to the cap.
         this.cfg.log("warn", "proveUnexecutable reverted on-chain, retrying with more gas", { tx: hash });
         bump *= 2n;
