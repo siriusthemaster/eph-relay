@@ -189,7 +189,7 @@ test("MED-01: RelayServer serializes proveUnexecutable() with submit() through t
       maxConcurrent = Math.max(maxConcurrent, activeWrites);
       await new Promise((r) => setTimeout(r, 25));
       activeWrites--;
-      return H32;
+      return H32 as `0x${string}`;
     },
     confirm: async () => ({ status: "reverted" as const, executed: false, feeReceived: 0n }),
     proveUnexecutable: async () => {
@@ -197,7 +197,7 @@ test("MED-01: RelayServer serializes proveUnexecutable() with submit() through t
       maxConcurrent = Math.max(maxConcurrent, activeWrites);
       await new Promise((r) => setTimeout(r, 25));
       activeWrites--;
-      return H32;
+      return H32 as `0x${string}`;
     },
   });
   await run({ dryRun: false, rateLimit: { max: 10, windowMs: 60_000 } }, s, async (u) => {

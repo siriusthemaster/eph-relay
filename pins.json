@@ -1,6 +1,6 @@
 {
   "comment": "Expected runtime code of the eph-relay contracts. maskedCodehash = keccak256(runtime code with immutable slots zeroed). Checked by scripts/pins-check.sh.",
-  "sourceCommit": "8bc5d0ecfbd536c1462f564fe9bffa9a8271ac1e",
+  "sourceCommit": "d3452f81b2347f96a6363b4307219904b1c2ed71",
   "build": {
     "evmVersion": "prague",
     "viaIR": true,
@@ -133,118 +133,126 @@
     },
     "registry": {
       "name": "RelayerRegistry",
-      "bytes": 13289,
+      "bytes": 15074,
       "immutableRanges": [
         [
-          414,
+          436,
           32
         ],
         [
-          515,
+          537,
           32
         ],
         [
-          661,
+          683,
           32
         ],
         [
-          1587,
+          1700,
           32
         ],
         [
-          2360,
+          2082,
           32
         ],
         [
-          2763,
+          2453,
           32
         ],
         [
-          3094,
+          2982,
           32
         ],
         [
-          3623,
+          3725,
           32
         ],
         [
-          4337,
+          5351,
           32
         ],
         [
-          4814,
+          5828,
           32
         ],
         [
-          6112,
+          7082,
           32
         ],
         [
-          6345,
+          7315,
           32
         ],
         [
-          6474,
+          7444,
           32
         ],
         [
-          7119,
+          8009,
           32
         ],
         [
-          7806,
+          8621,
           32
         ],
         [
-          8969,
+          9420,
           32
         ],
         [
-          9093,
+          10350,
           32
         ],
         [
-          9131,
+          10573,
           32
         ],
         [
-          9210,
+          10611,
           32
         ],
         [
-          9248,
+          10690,
           32
         ],
         [
-          10511,
+          10728,
           32
         ],
         [
-          10582,
+          11900,
           32
         ],
         [
-          11332,
+          11971,
           32
         ],
         [
-          11621,
+          12721,
           32
         ],
         [
-          11774,
+          13010,
           32
         ],
         [
-          11896,
+          13163,
           32
         ],
         [
-          12407,
+          13285,
+          32
+        ],
+        [
+          14060,
+          32
+        ],
+        [
+          14501,
           32
         ]
       ],
-      "maskedCodehash": "0xf6497418eca747eb3a9dd1d6fcd721bf9f93da2bbe14359f016431c829658b8e",
+      "maskedCodehash": "0xf5ed0de46df9a63c08dae9ff48b8f39680c1719d0d14e99ea29ffaea57c67daf",
       "compiler": "0.8.28+commit.7893614a"
     },
     "tank": {
