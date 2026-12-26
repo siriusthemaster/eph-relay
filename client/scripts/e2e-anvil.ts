@@ -27,7 +27,7 @@ import {
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { artifact } from "../src/abi.js";
-import { Relayer } from "../src/relayer.js";
+import { Relayer, pullHashOf } from "../src/relayer.js";
 import { EMPTY_PULL, Mode, NO_SPONSOR, ZERO, voucherTypes, type Sponsor, type Withdrawal } from "../src/types.js";
 import { signDelegation, signPermit2Pull, signPermitPull, signWithdrawal, withdrawalDigest } from "../src/wallet.js";
 
@@ -186,7 +186,7 @@ async function run() {
     const sig = await signWithdrawal(stealth, chainId, fwd.address, w);
     const pull = await signPermitPull(stealth, { address: eph.address, name: "ephemeral", nonce: 0n, chainId }, fwd.address, w.amount, w.deadline);
     const { fee } = await relayer.validate({ withdrawal: w, stealthSig: sig, pull }, await now());
-    await relayer.receipt(w, await now());
+    await relayer.receipt(w, await now(), pullHashOf(sig, pull));
     const rc = await pub.waitForTransactionReceipt({ hash: await relayer.submit({ withdrawal: w, stealthSig: sig, pull }, fee) });
     row("withdraw: EIP-2612 permit, $EPH, fee to relayer", rc.gasUsed, "one tx, stealth holds no ETH");
     await assertNoEth(stealth.address);
@@ -327,9 +327,9 @@ async function run() {
     const stealth = delegatedStealth;
     const w = mk(stealth.address, plain.address, 100_000_000n, 1_000_000n, 9n);
     const sig = await signWithdrawal(stealth, chainId, fwd.address, w);
-    const { receipt, signature } = await relayer.receipt(w, await now());
-    await warp(600); // the relayer never sends it
     const pull = { ...EMPTY_PULL, mode: Mode.DELEGATE };
+    const { receipt, signature } = await relayer.receipt(w, await now(), pullHashOf(sig, pull));
+    await warp(600); // the relayer never sends it
     const ex = await send(watcher, fwd.address, fwd.abi, "withdraw", [w, sig, pull, 500_000n, NO_SPONSOR]);
     row("watcher executes the late withdrawal itself", ex.gasUsed, "earns the fee");
     const sl = await send(watcher, reg.address, reg.abi, "slashLate", [receipt, signature]);

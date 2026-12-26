@@ -19,7 +19,7 @@ import {
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { mainnet } from "viem/chains";
 import { artifact } from "../src/abi.js";
-import { Relayer } from "../src/relayer.js";
+import { Relayer, pullHashOf } from "../src/relayer.js";
 import { EMPTY_PULL, Mode, NO_SPONSOR, ZERO, voucherTypes, type Sponsor, type Withdrawal } from "../src/types.js";
 import { signDelegation, signPermitPull, signWithdrawal, withdrawalDigest } from "../src/wallet.js";
 
@@ -411,11 +411,11 @@ async function main() {
     await fund(dep.tPLAIN, stealth.address, 500_000_000n, "mint tPLAIN for the slash drill");
     const w = mk(stealth.address, dep.tPLAIN, 100_000_000n, 1_000_000n, 9n);
     const sig = await signWithdrawal(stealth, chainId, dep.forwarder, w);
-    const { receipt, signature } = await extRelayer.receipt(w, await chainNow());
+    const pull = { ...EMPTY_PULL, mode: Mode.DELEGATE };
+    const { receipt, signature } = await extRelayer.receipt(w, await chainNow(), pullHashOf(sig, pull));
     const relayBy = receipt.relayBy;
     say("external relayer signed a receipt and now goes silent");
     await waitUntil(relayBy + 30n + 14n);
-    const pull = { ...EMPTY_PULL, mode: Mode.DELEGATE };
     await send(watcher, dep.forwarder, ABI.fwd, "withdraw", [w, sig, pull, 500_000n, NO_SPONSOR], "watcher executes the late withdrawal", 0n, "earns the fee");
     const before = await poolBal();
     const bondBefore = ((await read<any>(dep.registry, ABI.reg, "relayers", [extRelayerAcct.address]))[0]) as bigint;

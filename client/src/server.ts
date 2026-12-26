@@ -3,11 +3,12 @@ import { timingSafeEqual } from "node:crypto";
 import type { Address, Hex } from "viem";
 import {
   RelayJobStore,
+  deserializeReceipt,
   deserializeRelayRequest,
   serializeReceipt,
   type PersistedRelayJob,
 } from "./jobStore.js";
-import type { RelayRequest, RelayerConfig } from "./relayer.js";
+import { pullHashOf, type RelayRequest, type RelayerConfig } from "./relayer.js";
 import { revertName } from "./revert.js";
 import { matchRoute } from "./route.js";
 import { BadRequest, parseRelayRequest } from "./schema.js";
@@ -21,7 +22,8 @@ export interface RelayerLike {
   validate(req: RelayRequest, nowSec: bigint): Promise<{ fee: bigint; gas: bigint }>;
   simulate(req: RelayRequest, fee: bigint): Promise<void>;
   submit(req: RelayRequest, fee: bigint): Promise<Hex>;
-  receipt(w: RelayRequest["withdrawal"], nowSec: bigint): Promise<{ receipt: Receipt; signature: Hex }>;
+  /** HIGH-01: pullHash = pullHashOf(stealthSig, pull) of the request being receipted. */
+  receipt(w: RelayRequest["withdrawal"], nowSec: bigint, pullHash: Hex): Promise<{ receipt: Receipt; signature: Hex }>;
   digest(w: RelayRequest["withdrawal"]): Hex;
   /** Current fee caps from the node, in wei. */
   maxFeePerGas(): Promise<bigint>;
@@ -31,8 +33,13 @@ export interface RelayerLike {
    * Optional so stubs and old adapters keep working; without it the server cannot tell a revert from a success.
    */
   confirm?(txHash: Hex, req: RelayRequest, timeoutMs: number): Promise<RelayOutcome>;
-  /** RELAY-01 rebuttal for a receipted withdrawal that can no longer execute. Throws if it is still executable. */
+  /** RELAY-01 rebuttal for a challenged withdrawal that can no longer execute. Throws if it is still executable. */
   proveUnexecutable?(req: RelayRequest): Promise<Hex>;
+  /**
+   * HIGH-01 rebuttal for a signed Receipt whose committed (stealthSig, pull) can no longer execute, even when the
+   * stealth balance is intact and no challenge is open (proveUnexecutable reverts StillExecutable in that case).
+   */
+  proveReceiptUnexecutable?(receipt: Receipt, receiptSignature: Hex, req: RelayRequest): Promise<Hex>;
 }
 
 /** What the chain says about one relay tx. */
@@ -176,7 +183,9 @@ export class RelayServer {
             summary.confirmed++;
           } else {
             const code = out.status !== "success" ? ERR.REVERTED : ERR.NOT_EXECUTED;
-            this.jobs.transition(job.id, "reverted", { error: code });
+            // HIGH-01: the signed Receipt survived the restart on disk; rebut it before the job turns terminal.
+            const rb = await this.rebutSignedReceipt(job, rr);
+            this.jobs.transition(job.id, "reverted", { error: code, retryable: rb.stillExecutable });
             summary.reverted++;
           }
         } catch (e) {
@@ -198,6 +207,8 @@ export class RelayServer {
             this.jobs.transition(job.id, "confirmed");
             summary.confirmed++;
           } else {
+            // HIGH-01: a Receipt may already have been signed (and handed out) before the crash.
+            if (job.receipt && job.receiptSignature) await this.rebutSignedReceipt(job, rr);
             this.jobs.transition(job.id, "failed", { error: `recovery rejected: ${msg}` });
             this.seen.delete(job.id);
             this.seen.delete(job.nonceKey);
@@ -218,7 +229,8 @@ export class RelayServer {
               summary.confirmed++;
             } else {
               const code = out.status !== "success" ? ERR.REVERTED : ERR.NOT_EXECUTED;
-              this.jobs.transition(job.id, "reverted", { error: code });
+              const rb = await this.rebutSignedReceipt(this.jobs.get(job.id) ?? job, rr);
+              this.jobs.transition(job.id, "reverted", { error: code, retryable: rb.stillExecutable });
               summary.reverted++;
             }
           }
@@ -231,6 +243,44 @@ export class RelayServer {
       }
     }
     return summary;
+  }
+
+  /**
+   * HIGH-01 rebuttal path. Prefers proveReceiptUnexecutable with the Receipt exactly as signed. Falls back to
+   * proveUnexecutable only when the adapter has no receipt rebuttal, or when the persisted Receipt predates
+   * pullHash (a zero pullHash can never match, so the receipt call would only revert ChallengeMismatch).
+   */
+  private async rebutReceipt(
+    receipt: Receipt | undefined,
+    receiptSignature: Hex | undefined,
+    rr: RelayRequest,
+    label: string,
+  ): Promise<{ rebuttalTx?: Hex; stillExecutable: boolean }> {
+    let rebuttalTx: Hex | undefined;
+    let stillExecutable = false;
+    const useReceipt = !!this.relayer.proveReceiptUnexecutable && !!receipt?.pullHash && !/^0x0{64}$/.test(receipt.pullHash) && !!receiptSignature;
+    if (!useReceipt && !this.relayer.proveUnexecutable) return { rebuttalTx, stillExecutable };
+    try {
+      // MED-01: serialize rebuttal tx through this.chain so it cannot collide with submit() EOA nonces.
+      rebuttalTx = await (this.chain = this.chain.catch(() => undefined).then(() =>
+        useReceipt
+          ? this.relayer.proveReceiptUnexecutable!(receipt!, receiptSignature!, rr)
+          : this.relayer.proveUnexecutable!(rr),
+      ));
+    } catch (e) {
+      const name = revertName(e);
+      stillExecutable = name === "StillExecutable";
+      console.error("[relay-server] rebuttal not sent", label, name ?? shortErr(e));
+    }
+    return { rebuttalTx, stillExecutable };
+  }
+
+  /** Rebuilds the signed Receipt of a persisted job (recomputing pullHash for files written before it was stored). */
+  private async rebutSignedReceipt(job: PersistedRelayJob, rr: RelayRequest) {
+    // Only a Receipt persisted with its pullHash can be rebutted with proveReceiptUnexecutable: the signature covers
+    // pullHash, so a Receipt signed before this fix (pullHash = 0, or not stored) must not be rewritten.
+    const receipt = job.receipt ? deserializeReceipt(job.receipt) : undefined;
+    return this.rebutReceipt(receipt, job.receiptSignature, rr, job.txHash ?? job.id);
   }
 
   listen(port: number, host = "127.0.0.1"): Promise<Server> {
@@ -553,9 +603,12 @@ export class RelayServer {
     this.jobs.recordAccepted({ id: digest, nonceKey, fee, gas, request: rr });
 
     // Live: sign a receipt, persist intent BEFORE broadcast, then send one transaction at a time.
+    let signed: { receipt: Receipt; signature: Hex } | undefined;
     try {
       const result: { receipt: Receipt; signature: Hex; txHash: Hex } = await (this.chain = this.chain.catch(() => undefined).then(async () => {
-        const { receipt, signature } = await this.relayer.receipt(w, nowSec);
+        // HIGH-01: commit to the exact (stealthSig, pull) in the Receipt, so proveReceiptUnexecutable can match it.
+        const { receipt, signature } = await this.relayer.receipt(w, nowSec, pullHashOf(rr.stealthSig, rr.pull));
+        signed = { receipt, signature };
         // Atomic disk write BEFORE broadcast so a crash/restart never strands an in-flight relay.
         this.jobs.transition(digest, "broadcasting", {
           receipt: serializeReceipt(receipt),
@@ -584,18 +637,7 @@ export class RelayServer {
         const code = out.status !== "success" ? ERR.REVERTED : ERR.NOT_EXECUTED;
         // We signed a Receipt, so the bond is on the line. Post the RELAY-01 rebuttal if the withdrawal can no
         // longer execute; if it still can, unblock the nonce so the client may retry and we can honour the receipt.
-        let rebuttalTx: Hex | undefined;
-        let stillExecutable = false;
-        if (this.relayer.proveUnexecutable) {
-          try {
-            // MED-01: serialize rebuttal tx through this.chain so it cannot collide with submit() EOA nonces.
-            rebuttalTx = await (this.chain = this.chain.catch(() => undefined).then(() => this.relayer.proveUnexecutable!(rr)));
-          } catch (e) {
-            const name = revertName(e);
-            stillExecutable = name === "StillExecutable";
-            console.error("[relay-server] rebuttal not sent", result.txHash, name ?? shortErr(e));
-          }
-        }
+        const { rebuttalTx, stillExecutable } = await this.rebutReceipt(result.receipt, result.signature, rr, result.txHash);
         this.jobs.transition(digest, "reverted", { error: code, retryable: stillExecutable });
         if (stillExecutable) {
           this.seen.delete(digest);
@@ -614,6 +656,12 @@ export class RelayServer {
       return this.json(res, 200, { ok: true, dryRun: false, confirmed: true, ...sent });
     } catch (e) {
       this.counters.failed++;
+      // HIGH-01: the Receipt was signed before submit. If submit failed because the pull no longer works (for example
+      // estimateGas reverts), rebut the signed Receipt now, before the job turns terminal and drops the request.
+      let rebuttalTx: Hex | undefined;
+      if (signed) {
+        ({ rebuttalTx } = await this.rebutReceipt(signed.receipt, signed.signature, rr, digest));
+      }
       // Transition to failed so zero phantom pending rows remain on disk.
       try {
         this.jobs.transition(digest, "failed", { error: shortErr(e) });
@@ -622,7 +670,7 @@ export class RelayServer {
       }
       this.seen.delete(digest);
       this.seen.delete(nonceKey);
-      return this.json(res, 502, { ok: false, error: `submit failed: ${shortErr(e)}` });
+      return this.json(res, 502, { ok: false, error: `submit failed: ${shortErr(e)}`, ...(signed ? { receipt: signed.receipt, receiptSignature: signed.signature, rebuttalTx } : {}) });
     }
   }
 }
@@ -641,11 +689,12 @@ export function fromRelayer(r: import("./relayer.js").Relayer): RelayerLike {
     validate: (q, n) => r.validate(q, n),
     simulate: (q, f) => r.simulate(q, f),
     submit: (q, f) => r.submit(q, f),
-    receipt: (w, n) => r.receipt(w, n),
+    receipt: (w, n, pullHash) => r.receipt(w, n, pullHash),
     digest: (w) => r.digest(w),
     maxFeePerGas: async () => (await r.pub.estimateFeesPerGas()).maxFeePerGas,
     balance: () => r.pub.getBalance({ address: r.address }),
     confirm: (h, q, t) => r.confirm(h, q, t),
     proveUnexecutable: (q) => r.proveUnexecutable(q),
+    proveReceiptUnexecutable: (rc, sig, q) => r.proveReceiptUnexecutable(rc, sig, q),
   };
 }

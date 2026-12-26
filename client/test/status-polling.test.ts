@@ -49,11 +49,12 @@ function makeStubRelayer(): RelayerLike {
     validate: async () => ({ fee: 5_000_000_000_000_000n, gas: 200_000n }),
     simulate: async () => undefined,
     submit: async () => ("0x" + String(++seq).padStart(64, "0")) as Hex,
-    receipt: async (w, nowSec) => ({
+    receipt: async (w, nowSec, pullHash) => ({
       receipt: {
         relayer: D,
         withdrawal: ("0x" + String(w.nonce).padStart(64, "a")) as Hex,
         relayBy: nowSec + 120n,
+        pullHash,
       },
       signature: SIG65,
     }),

@@ -380,4 +380,50 @@ contract Relay01FixTest is Base {
         address ok = ppSink.sinkAddress(abi.encode(uint256(12345), address(0xBEEF)));
         assertTrue(ok != address(0));
     }
+
+    /// HIGH-01 (client side): a Receipt signed with the zero pullHash (the old client default) can never be rebutted
+    /// with the real (stealthSig, pull): proveReceiptUnexecutable reverts ChallengeMismatch, and once the pull is
+    /// restored and executed late, slashLate still takes the bond. The same Receipt signed with the committed
+    /// pullHash is rebutted and the slash is blocked.
+    function test_high01_clientZeroPullHashReceiptCannotBeRebutted() public {
+        _register(relayer);
+        StealthForwarder.Withdrawal memory w = _w(address(eph), 10_000e18, 50e18);
+        bytes memory sig = _signW(w);
+        bytes32 d = fwd.hashWithdrawal(w);
+        StealthForwarder.Pull memory p1 = _permitPull(10_000e18);
+
+        RelayerRegistry.Receipt memory zeroRc = RelayerRegistry.Receipt(relayer, d, uint64(_now() + 5 minutes), bytes32(0));
+        bytes memory zeroSig = _sign(relayerPk, registry.hashReceipt(zeroRc));
+
+        // Attacker bumps the permit nonce while keeping the full balance at the stealth address.
+        eph.permit(stealth, address(fwd), 10_000e18, p1.permitDeadline, p1.v, p1.r, p1.s);
+        vm.prank(stealth);
+        eph.approve(address(fwd), 0);
+
+        vm.prank(relayer);
+        vm.expectRevert(RelayerRegistry.ChallengeMismatch.selector);
+        registry.proveReceiptUnexecutable(zeroRc, zeroSig, w, sig, p1);
+        vm.prank(relayer);
+        vm.expectRevert(RelayerRegistry.StillExecutable.selector);
+        registry.proveUnexecutable(relayer, w, sig, p1);
+
+        // Control: the Receipt committed to the real pull is rebutted.
+        (RelayerRegistry.Receipt memory rc, bytes memory rsig) =
+            _receiptWithPull(relayer, relayerPk, d, uint64(_now() + 5 minutes), sig, p1);
+        vm.prank(relayer);
+        registry.proveReceiptUnexecutable(rc, rsig, w, sig, p1);
+        assertEq(registry.pullExcusedAt(d, relayer, rc.pullHash), _now());
+        assertEq(registry.pullExcusedAt(d, relayer, bytes32(0)), 0);
+
+        _skip(10 minutes);
+        StealthForwarder.Pull memory p2 = _permitPull(10_000e18);
+        vm.prank(watcher);
+        fwd.withdraw(w, sig, p2, 50e18, _noSponsor());
+
+        (uint128 bondBefore,,,,,) = registry.relayers(relayer);
+        vm.prank(watcher);
+        registry.slashLate(zeroRc, zeroSig);
+        (uint128 bondAfter,,,,,) = registry.relayers(relayer);
+        assertLt(bondAfter, bondBefore, "zero pullHash receipt is slashable");
+    }
 }
