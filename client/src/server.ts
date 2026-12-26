@@ -78,6 +78,8 @@ export type ServerConfig = {
   corsOrigin?: string;
   /** How long a live relay waits for its mined receipt before answering, ms. Only used when the relayer has confirm(). */
   confirmTimeoutMs: number;
+  /** TTL for caching relayer.balance() on GET /status, ms (prevents RPC amplification). */
+  statusBalanceCacheMs?: number;
 };
 
 export const DEFAULTS: Omit<ServerConfig, "dryRun"> = {
@@ -88,6 +90,7 @@ export const DEFAULTS: Omit<ServerConfig, "dryRun"> = {
   rateLimit: { max: 20, windowMs: 60_000 },
   trustProxy: false,
   confirmTimeoutMs: 90_000,
+  statusBalanceCacheMs: 15_000,
 };
 
 export type Counters = {
@@ -123,6 +126,7 @@ export class RelayServer {
    */
   private inflight = new Set<string>();
   private chain: Promise<any> = Promise.resolve(); // serialises live sends (one nonce at a time)
+  private cachedBalance: { value: bigint; at: number } | null = null;
   private server?: Server;
 
   constructor(
@@ -259,9 +263,17 @@ export class RelayServer {
 
   private ip(req: IncomingMessage): string {
     if (this.cfg.trustProxy) {
+      const cf = req.headers["cf-connecting-ip"];
+      const cfIp = (Array.isArray(cf) ? cf[0] : cf)?.trim();
+      if (cfIp) return cfIp;
       const xff = req.headers["x-forwarded-for"];
-      const first = (Array.isArray(xff) ? xff[0] : xff)?.split(",")[0]?.trim();
-      if (first) return first;
+      const raw = Array.isArray(xff) ? xff[xff.length - 1] : xff;
+      if (raw) {
+        const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+        // Rightmost hop is appended by the trusted reverse proxy; leftmost entries are client-forgeable.
+        const last = parts[parts.length - 1];
+        if (last) return last;
+      }
     }
     return req.socket.remoteAddress ?? "unknown";
   }
@@ -275,8 +287,15 @@ export class RelayServer {
       return true;
     }
     arr.push(t);
+    if (!bucket.has(ip) && bucket.size >= 10_000) {
+      for (const [k, v] of bucket) if (!v.some((x) => t - x < windowMs)) bucket.delete(k);
+      while (bucket.size >= 10_000) {
+        const oldest = bucket.keys().next().value;
+        if (oldest === undefined) break;
+        bucket.delete(oldest);
+      }
+    }
     bucket.set(ip, arr);
-    if (bucket.size > 10_000) for (const [k, v] of bucket) if (!v.some((x) => t - x < windowMs)) bucket.delete(k);
     return false;
   }
 
@@ -390,11 +409,24 @@ export class RelayServer {
             return this.json(res, 404, { ok: false, error: "unknown relay id" });
           }
         }
+        if (this.limited(this.ip(req))) {
+          this.counters.rateLimited++;
+          res.setHeader("retry-after", String(Math.ceil(this.cfg.rateLimit.windowMs / 1000)));
+          return this.json(res, 429, { ok: false, error: "rate limited" });
+        }
         let balanceWei: string | null = null;
-        try {
-          balanceWei = (await this.relayer.balance()).toString();
-        } catch {
-          /* RPC down: still report the rest */
+        const ttl = this.cfg.statusBalanceCacheMs ?? DEFAULTS.statusBalanceCacheMs ?? 15_000;
+        const nowMs = this.now();
+        if (this.cachedBalance && nowMs - this.cachedBalance.at < ttl) {
+          balanceWei = this.cachedBalance.value.toString();
+        } else {
+          try {
+            const bal = await this.relayer.balance();
+            this.cachedBalance = { value: bal, at: nowMs };
+            balanceWei = bal.toString();
+          } catch {
+            /* RPC down: still report the rest */
+          }
         }
         return this.json(res, 200, {
           ok: true,
@@ -556,7 +588,8 @@ export class RelayServer {
         let stillExecutable = false;
         if (this.relayer.proveUnexecutable) {
           try {
-            rebuttalTx = await this.relayer.proveUnexecutable(rr);
+            // MED-01: serialize rebuttal tx through this.chain so it cannot collide with submit() EOA nonces.
+            rebuttalTx = await (this.chain = this.chain.catch(() => undefined).then(() => this.relayer.proveUnexecutable!(rr)));
           } catch (e) {
             const name = revertName(e);
             stillExecutable = name === "StillExecutable";

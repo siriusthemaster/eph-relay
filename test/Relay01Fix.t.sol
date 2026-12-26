@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Base} from "./Base.t.sol";
 import {StealthForwarder} from "../src/StealthForwarder.sol";
+import {PrivacyPoolsSink} from "../src/sinks/PrivacyPoolsSink.sol";
 import {RelayerRegistry} from "../src/RelayerRegistry.sol";
 
 /// @dev balanceOf works, every transfer burns all gas it is given.
@@ -293,5 +294,90 @@ contract Relay01FixTest is Base {
         StealthForwarder.Withdrawal memory w = _w(address(eph), 1e18, 0);
         vm.expectRevert(StealthForwarder.OnlyRegistry.selector);
         fwd.probe(w, "", _delegatePull(), relayer);
+    }
+
+    // ---------------------------------------------------------------- HIGH-01 & MED-04 regressions
+
+    /// HIGH-01: Attacker keeps full token balance at stealth S, obtains signed Receipt(pullHash),
+    /// revokes the ERC-2612 permit without reducing balanceOf(S), waits past relayBy + LATE_GRACE,
+    /// restores pull and executes late. Honest relayer proves receipt unexecutable via
+    /// proveReceiptUnexecutable(), blocking the 20,000 EPH grief-slash.
+    function test_high01_pullRevocationOnReceipt_rebuttedAndSlashBlocked() public {
+        _register(relayer);
+        StealthForwarder.Withdrawal memory w = _w(address(eph), 10_000e18, 50e18);
+        bytes memory sig = _signW(w);
+        bytes32 d = fwd.hashWithdrawal(w);
+        StealthForwarder.Pull memory p1 = _permitPull(10_000e18);
+        (RelayerRegistry.Receipt memory rc, bytes memory rsig) =
+            _receiptWithPull(relayer, relayerPk, d, uint64(_now() + 5 minutes), sig, p1);
+
+        // Attacker bumps permit nonce and clears allowance while keeping full EPH balance at stealth.
+        eph.permit(stealth, address(fwd), 10_000e18, p1.permitDeadline, p1.v, p1.r, p1.s);
+        vm.prank(stealth);
+        eph.approve(address(fwd), 0);
+        assertGe(eph.balanceOf(stealth), w.amount);
+
+        // Old proveUnexecutable() still reverts StillExecutable (no open challenge, balance intact),
+        // while proveReceiptUnexecutable() probes the committed pullHash and records pullExcusedAt.
+        vm.prank(relayer);
+        registry.proveReceiptUnexecutable(rc, rsig, w, sig, p1);
+        assertEq(registry.pullExcusedAt(d, relayer, rc.pullHash), _now());
+
+        // Attacker waits past relayBy + LATE_GRACE, restores pull via fresh permit, executes late.
+        _skip(10 minutes);
+        StealthForwarder.Pull memory p2 = _permitPull(10_000e18);
+        vm.prank(watcher);
+        fwd.withdraw(w, sig, p2, 50e18, _noSponsor());
+
+        // Grief-slash reverts with Rebuttal; honest relayer bond is untouched.
+        (uint128 bondBefore,,,,,) = registry.relayers(relayer);
+        vm.prank(watcher);
+        vm.expectRevert(RelayerRegistry.Rebuttal.selector);
+        registry.slashLate(rc, rsig);
+        (uint128 bondAfter,,,,,) = registry.relayers(relayer);
+        assertEq(bondAfter, bondBefore);
+    }
+
+    /// HIGH-01 soundness: a dishonest relayer cannot excuse a real Receipt by self-signing a second
+    /// fake Receipt with a broken pullHash and calling proveReceiptUnexecutable on the fake one.
+    function test_high01_dishonestRelayerCannotSelfExcuseViaFakePullHash() public {
+        _register(relayer);
+        StealthForwarder.Withdrawal memory w = _w(address(eph), 10_000e18, 50e18);
+        bytes memory sig = _signW(w);
+        bytes32 d = fwd.hashWithdrawal(w);
+        StealthForwarder.Pull memory realPull = _permitPull(10_000e18);
+        (RelayerRegistry.Receipt memory realRc, bytes memory realSig) =
+            _receiptWithPull(relayer, relayerPk, d, uint64(_now() + 5 minutes), sig, realPull);
+
+        // Dishonest relayer self-signs a second Receipt with a garbage pull and rebuts it.
+        StealthForwarder.Pull memory garbage;
+        garbage.mode = StealthForwarder.Mode.PERMIT;
+        (RelayerRegistry.Receipt memory fakeRc, bytes memory fakeSig) =
+            _receiptWithPull(relayer, relayerPk, d, uint64(_now() + 5 minutes), sig, garbage);
+        vm.prank(relayer);
+        registry.proveReceiptUnexecutable(fakeRc, fakeSig, w, sig, garbage);
+
+        // Real receipt is NOT excused: late execution still slashes the dishonest relayer.
+        _skip(10 minutes);
+        vm.prank(watcher);
+        fwd.withdraw(w, sig, realPull, 50e18, _noSponsor());
+        (uint128 bondBefore,,,,,) = registry.relayers(relayer);
+        vm.prank(watcher);
+        registry.slashLate(realRc, realSig);
+        (uint128 bondAfter,,,,,) = registry.relayers(relayer);
+        assertLt(bondAfter, bondBefore);
+    }
+
+    /// MED-04: PrivacyPoolsSink rejects recovery == address(0) and malformed params length.
+    function test_med04_privacyPoolsSinkRejectsZeroRecoveryAndBadParams() public {
+        PrivacyPoolsSink ppSink = new PrivacyPoolsSink(address(0x1234));
+        vm.expectRevert(PrivacyPoolsSink.BadParams.selector);
+        ppSink.sinkAddress(abi.encode(uint256(12345), address(0)));
+
+        vm.expectRevert(PrivacyPoolsSink.BadParams.selector);
+        ppSink.sinkAddress(hex"1234");
+
+        address ok = ppSink.sinkAddress(abi.encode(uint256(12345), address(0xBEEF)));
+        assertTrue(ok != address(0));
     }
 }

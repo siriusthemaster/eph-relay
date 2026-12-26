@@ -245,7 +245,7 @@ contract RegistryHandler is Test {
             if (rc.relayBy == 0) continue; // its withdrawal slot was reused
             address who = actors[rc.relayer];
             bytes32 digest = fwd.hashWithdrawal(ws[rc.wIdx]);
-            RelayerRegistry.Receipt memory receipt = RelayerRegistry.Receipt(who, digest, rc.relayBy);
+            RelayerRegistry.Receipt memory receipt = RelayerRegistry.Receipt(who, digest, rc.relayBy, bytes32(0));
             (uint8 v, bytes32 rr, bytes32 s) = vm.sign(pks[rc.relayer], registry.hashReceipt(receipt));
             bytes memory sig = abi.encodePacked(rr, s, v);
             if (_slash(who, digest, claimant, abi.encodeCall(RelayerRegistry.slashLate, (receipt, sig)))) return;
