@@ -1,6 +1,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import type { Address, Hex } from "viem";
+import {
+  RelayJobStore,
+  deserializeRelayRequest,
+  serializeReceipt,
+  type PersistedRelayJob,
+} from "./jobStore.js";
 import type { RelayRequest, RelayerConfig } from "./relayer.js";
 import { revertName } from "./revert.js";
 import { matchRoute } from "./route.js";
@@ -57,6 +63,12 @@ export type ServerConfig = {
   maxFeeBps: bigint;
   maxBodyBytes: number;
   rateLimit: { max: number; windowMs: number };
+  /** Separate rate limit for unknown/malformed /status?id=... polls. Defaults to rateLimit. */
+  unknownStatusRateLimit?: { max: number; windowMs: number };
+  /** Optional path to persist active relay jobs atomically to disk across restarts. */
+  jobStorePath?: string;
+  /** Optional pre-configured job store instance. */
+  jobStore?: RelayJobStore;
   /** If set, POST /relay needs `Authorization: Bearer <key>`. */
   apiKey?: string;
   /** If set, only these tokens are relayed (lowercased addresses). */
@@ -88,10 +100,21 @@ export type Counters = {
   unconfirmed: number;
 };
 
+export type RecoverySummary = {
+  recovered: number;
+  confirmed: number;
+  reverted: number;
+  failed: number;
+};
+
+const HEX32_RE = /^0x[0-9a-fA-F]{64}$/u;
+
 export class RelayServer {
   readonly counters: Counters = { accepted: 0, submitted: 0, failed: 0, rejected: 0, rateLimited: 0, dryRun: 0, reverted: 0, feeShort: 0, unconfirmed: 0 };
   readonly startedAt = Date.now();
+  readonly jobs: RelayJobStore;
   private hits = new Map<string, number[]>();
+  private unknownStatusHits = new Map<string, number[]>();
   private seen = new Map<string, number>(); // withdrawal digest and stealth+nonce key -> unix ms, dedupe
   /**
    * In-flight lock on (chainId, stealth, nonce), taken before the first await. The forwarder accepts each
@@ -106,7 +129,105 @@ export class RelayServer {
     readonly relayer: RelayerLike,
     readonly cfg: ServerConfig,
     readonly now: () => number = Date.now,
-  ) {}
+  ) {
+    this.jobs = cfg.jobStore ?? new RelayJobStore({ filePath: cfg.jobStorePath, now });
+    // Hydrate dedupe cache from persisted non-failed jobs so restarts cannot double-submit.
+    for (const job of this.jobs.list()) {
+      if (job.status !== "failed") {
+        this.seen.set(job.id, job.updatedAt);
+        this.seen.set(job.nonceKey, job.updatedAt);
+      }
+    }
+  }
+
+  /**
+   * Idempotent startup recovery for jobs persisted before a process crash/restart (modeled on z0r0z/tacit 57c6641).
+   * - `submitted` jobs (txHash on disk) are confirmed on-chain without re-broadcasting.
+   * - `broadcasting` jobs (crashed before txHash saved) are simulated first: if still executable, broadcast once
+   *   and confirmed; if nonce already used on-chain, marked `confirmed`; otherwise marked `failed` (zero phantom rows).
+   */
+  async recover(): Promise<RecoverySummary> {
+    const summary: RecoverySummary = { recovered: 0, confirmed: 0, reverted: 0, failed: 0 };
+    const pending = this.jobs.inFlight();
+    for (const job of pending) {
+      summary.recovered++;
+      this.seen.set(job.id, this.now());
+      this.seen.set(job.nonceKey, this.now());
+
+      if (!job.request) {
+        this.jobs.transition(job.id, "failed", { error: "missing persisted request payload" });
+        summary.failed++;
+        continue;
+      }
+
+      const rr = deserializeRelayRequest(job.request);
+      const fee = BigInt(job.fee);
+
+      if (job.status === "submitted" && job.txHash) {
+        if (!this.relayer.confirm) continue;
+        try {
+          const out = await this.relayer.confirm(job.txHash, rr, this.cfg.confirmTimeoutMs);
+          if (out.status === "success" && out.executed) {
+            this.jobs.transition(job.id, "confirmed");
+            summary.confirmed++;
+          } else {
+            const code = out.status !== "success" ? ERR.REVERTED : ERR.NOT_EXECUTED;
+            this.jobs.transition(job.id, "reverted", { error: code });
+            summary.reverted++;
+          }
+        } catch (e) {
+          console.error("[relay-server] recover confirm pending", job.txHash, shortErr(e));
+        }
+        continue;
+      }
+
+      if (job.status === "broadcasting") {
+        // Check on-chain state before broadcasting so we never double-submit an already-executed withdrawal.
+        let canSubmit = false;
+        try {
+          await this.relayer.simulate(rr, fee);
+          canSubmit = true;
+        } catch (e) {
+          const name = revertName(e);
+          const msg = shortErr(e);
+          if (name === "NonceUsed" || /nonces*used|alreadys*executed/i.test(msg)) {
+            this.jobs.transition(job.id, "confirmed");
+            summary.confirmed++;
+          } else {
+            this.jobs.transition(job.id, "failed", { error: `recovery rejected: ${msg}` });
+            this.seen.delete(job.id);
+            this.seen.delete(job.nonceKey);
+            summary.failed++;
+          }
+        }
+
+        if (!canSubmit) continue;
+
+        try {
+          const txHash: Hex = await (this.chain = this.chain.catch(() => undefined).then(() => this.relayer.submit(rr, fee)));
+          this.jobs.transition(job.id, "submitted", { txHash });
+          this.counters.submitted++;
+          if (this.relayer.confirm) {
+            const out = await this.relayer.confirm(txHash, rr, this.cfg.confirmTimeoutMs);
+            if (out.status === "success" && out.executed) {
+              this.jobs.transition(job.id, "confirmed");
+              summary.confirmed++;
+            } else {
+              const code = out.status !== "success" ? ERR.REVERTED : ERR.NOT_EXECUTED;
+              this.jobs.transition(job.id, "reverted", { error: code });
+              summary.reverted++;
+            }
+          }
+        } catch (e) {
+          this.jobs.transition(job.id, "failed", { error: `recovery submit failed: ${shortErr(e)}` });
+          this.seen.delete(job.id);
+          this.seen.delete(job.nonceKey);
+          summary.failed++;
+        }
+      }
+    }
+    return summary;
+  }
 
   listen(port: number, host = "127.0.0.1"): Promise<Server> {
     this.server = createServer((req, res) => void this.handle(req, res));
@@ -145,18 +266,26 @@ export class RelayServer {
     return req.socket.remoteAddress ?? "unknown";
   }
 
-  private limited(ip: string): boolean {
+  private checkWindow(bucket: Map<string, number[]>, ip: string, limit: { max: number; windowMs: number }): boolean {
     const t = this.now();
-    const { max, windowMs } = this.cfg.rateLimit;
-    const arr = (this.hits.get(ip) ?? []).filter((x) => t - x < windowMs);
+    const { max, windowMs } = limit;
+    const arr = (bucket.get(ip) ?? []).filter((x) => t - x < windowMs);
     if (arr.length >= max) {
-      this.hits.set(ip, arr);
+      bucket.set(ip, arr);
       return true;
     }
     arr.push(t);
-    this.hits.set(ip, arr);
-    if (this.hits.size > 10_000) for (const [k, v] of this.hits) if (!v.some((x) => t - x < windowMs)) this.hits.delete(k);
+    bucket.set(ip, arr);
+    if (bucket.size > 10_000) for (const [k, v] of bucket) if (!v.some((x) => t - x < windowMs)) bucket.delete(k);
     return false;
+  }
+
+  private limited(ip: string): boolean {
+    return this.checkWindow(this.hits, ip, this.cfg.rateLimit);
+  }
+
+  private unknownStatusLimited(ip: string): boolean {
+    return this.checkWindow(this.unknownStatusHits, ip, this.cfg.unknownStatusRateLimit ?? this.cfg.rateLimit);
   }
 
   private authorized(req: IncomingMessage): boolean {
@@ -193,6 +322,20 @@ export class RelayServer {
     });
   }
 
+  private jobView(job: PersistedRelayJob) {
+    return {
+      ok: true,
+      id: job.id,
+      status: job.status,
+      txHash: job.txHash ?? null,
+      fee: job.fee,
+      gas: job.gas,
+      error: job.error ?? null,
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+    };
+  }
+
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       // Exact match on the raw target: nothing is normalised or decoded before routing (see route.ts).
@@ -218,6 +361,35 @@ export class RelayServer {
         });
       }
       if (req.method === "GET" && pathname === "/status") {
+        const qIdx = req.url?.indexOf("?") ?? -1;
+        if (qIdx >= 0) {
+          const params = new URLSearchParams(req.url!.slice(qIdx + 1));
+          if (params.has("id")) {
+            const rawId = params.get("id") ?? "";
+            if (!HEX32_RE.test(rawId)) {
+              if (this.unknownStatusLimited(this.ip(req))) {
+                this.counters.rateLimited++;
+                const lim = this.cfg.unknownStatusRateLimit ?? this.cfg.rateLimit;
+                res.setHeader("retry-after", String(Math.ceil(lim.windowMs / 1000)));
+                return this.json(res, 429, { ok: false, error: "rate limited" });
+              }
+              return this.json(res, 400, { ok: false, error: "invalid relay id" });
+            }
+            const job = this.jobs.get(rawId as Hex);
+            if (job) {
+              // Known relay ID: passive status polling is exempt from caller's rate-limit quota (z0r0z/tacit 7bacc0a).
+              return this.json(res, 200, this.jobView(job));
+            }
+            // Unknown / spam relay ID: remains bounded by rate limiting.
+            if (this.unknownStatusLimited(this.ip(req))) {
+              this.counters.rateLimited++;
+              const lim = this.cfg.unknownStatusRateLimit ?? this.cfg.rateLimit;
+              res.setHeader("retry-after", String(Math.ceil(lim.windowMs / 1000)));
+              return this.json(res, 429, { ok: false, error: "rate limited" });
+            }
+            return this.json(res, 404, { ok: false, error: "unknown relay id" });
+          }
+        }
         let balanceWei: string | null = null;
         try {
           balanceWei = (await this.relayer.balance()).toString();
@@ -345,11 +517,20 @@ export class RelayServer {
       return this.json(res, 200, { ok: true, dryRun: true, fee, gas, withdrawal: digest });
     }
 
-    // Live: sign a receipt, then send one transaction at a time.
+    // Persist accepted state atomically before entering the broadcast queue.
+    this.jobs.recordAccepted({ id: digest, nonceKey, fee, gas, request: rr });
+
+    // Live: sign a receipt, persist intent BEFORE broadcast, then send one transaction at a time.
     try {
       const result: { receipt: Receipt; signature: Hex; txHash: Hex } = await (this.chain = this.chain.catch(() => undefined).then(async () => {
         const { receipt, signature } = await this.relayer.receipt(w, nowSec);
+        // Atomic disk write BEFORE broadcast so a crash/restart never strands an in-flight relay.
+        this.jobs.transition(digest, "broadcasting", {
+          receipt: serializeReceipt(receipt),
+          receiptSignature: signature,
+        });
         const txHash = await this.relayer.submit(rr, fee);
+        this.jobs.transition(digest, "submitted", { txHash });
         return { receipt, signature, txHash };
       }));
       this.counters.submitted++;
@@ -382,6 +563,7 @@ export class RelayServer {
             console.error("[relay-server] rebuttal not sent", result.txHash, name ?? shortErr(e));
           }
         }
+        this.jobs.transition(digest, "reverted", { error: code, retryable: stillExecutable });
         if (stillExecutable) {
           this.seen.delete(digest);
           this.seen.delete(nonceKey);
@@ -389,6 +571,7 @@ export class RelayServer {
         console.error("[relay-server]", code, result.txHash);
         return this.json(res, 502, { ok: false, error: code, retryable: stillExecutable, rebuttalTx, ...sent });
       }
+      this.jobs.transition(digest, "confirmed");
       const sponsored = !!rr.sponsor && rr.sponsor.integrator !== NO_SPONSOR.integrator;
       if (!sponsored && out.feeReceived < fee) {
         this.counters.feeShort++;
@@ -398,6 +581,12 @@ export class RelayServer {
       return this.json(res, 200, { ok: true, dryRun: false, confirmed: true, ...sent });
     } catch (e) {
       this.counters.failed++;
+      // Transition to failed so zero phantom pending rows remain on disk.
+      try {
+        this.jobs.transition(digest, "failed", { error: shortErr(e) });
+      } catch {
+        /* already terminal */
+      }
       this.seen.delete(digest);
       this.seen.delete(nonceKey);
       return this.json(res, 502, { ok: false, error: `submit failed: ${shortErr(e)}` });
