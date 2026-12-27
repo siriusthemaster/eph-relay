@@ -9,7 +9,7 @@ import {
   type PersistedRelayJob,
 } from "./jobStore.js";
 import { pullHashOf, type RelayRequest, type RelayerConfig } from "./relayer.js";
-import { revertName } from "./revert.js";
+import { isTransportError, revertName } from "./revert.js";
 import { matchRoute } from "./route.js";
 import { BadRequest, parseRelayRequest } from "./schema.js";
 import { NO_SPONSOR, type Receipt } from "./types.js";
@@ -115,6 +115,8 @@ export type RecoverySummary = {
   confirmed: number;
   reverted: number;
   failed: number;
+  /** Outcome still unknown (no receipt yet, or the RPC did not answer). The job stays in flight for the next recover(). */
+  pending: number;
 };
 
 const HEX32_RE = /^0x[0-9a-fA-F]{64}$/u;
@@ -156,9 +158,11 @@ export class RelayServer {
    * - `submitted` jobs (txHash on disk) are confirmed on-chain without re-broadcasting.
    * - `broadcasting` jobs (crashed before txHash saved) are simulated first: if still executable, broadcast once
    *   and confirmed; if nonce already used on-chain, marked `confirmed`; otherwise marked `failed` (zero phantom rows).
+   * - A job whose outcome is unknown (confirm timed out, RPC unreachable) is never marked `failed`: that would drop
+   *   the persisted request and signed Receipt, and unlock the nonce, while its transaction may still be mined.
    */
   async recover(): Promise<RecoverySummary> {
-    const summary: RecoverySummary = { recovered: 0, confirmed: 0, reverted: 0, failed: 0 };
+    const summary: RecoverySummary = { recovered: 0, confirmed: 0, reverted: 0, failed: 0, pending: 0 };
     const pending = this.jobs.inFlight();
     for (const job of pending) {
       summary.recovered++;
@@ -175,7 +179,10 @@ export class RelayServer {
       const fee = BigInt(job.fee);
 
       if (job.status === "submitted" && job.txHash) {
-        if (!this.relayer.confirm) continue;
+        if (!this.relayer.confirm) {
+          summary.pending++;
+          continue;
+        }
         try {
           const out = await this.relayer.confirm(job.txHash, rr, this.cfg.confirmTimeoutMs);
           if (out.status === "success" && out.executed) {
@@ -189,6 +196,7 @@ export class RelayServer {
             summary.reverted++;
           }
         } catch (e) {
+          summary.pending++;
           console.error("[relay-server] recover confirm pending", job.txHash, shortErr(e));
         }
         continue;
@@ -203,9 +211,12 @@ export class RelayServer {
         } catch (e) {
           const name = revertName(e);
           const msg = shortErr(e);
-          if (name === "NonceUsed" || /nonces*used|alreadys*executed/i.test(msg)) {
+          if (name === "AlreadyExecuted" || name === "NonceUsed" || /nonce\s*used|already\s*executed/i.test(msg)) {
             this.jobs.transition(job.id, "confirmed");
             summary.confirmed++;
+          } else if (isTransportError(e)) {
+            summary.pending++;
+            console.error("[relay-server] recover simulate unanswered", job.id, msg);
           } else {
             // HIGH-01: a Receipt may already have been signed (and handed out) before the crash.
             if (job.receipt && job.receiptSignature) await this.rebutSignedReceipt(job, rr);
@@ -218,27 +229,43 @@ export class RelayServer {
 
         if (!canSubmit) continue;
 
+        let txHash: Hex;
         try {
-          const txHash: Hex = await (this.chain = this.chain.catch(() => undefined).then(() => this.relayer.submit(rr, fee)));
-          this.jobs.transition(job.id, "submitted", { txHash });
-          this.counters.submitted++;
-          if (this.relayer.confirm) {
-            const out = await this.relayer.confirm(txHash, rr, this.cfg.confirmTimeoutMs);
-            if (out.status === "success" && out.executed) {
-              this.jobs.transition(job.id, "confirmed");
-              summary.confirmed++;
-            } else {
-              const code = out.status !== "success" ? ERR.REVERTED : ERR.NOT_EXECUTED;
-              const rb = await this.rebutSignedReceipt(this.jobs.get(job.id) ?? job, rr);
-              this.jobs.transition(job.id, "reverted", { error: code, retryable: rb.stillExecutable });
-              summary.reverted++;
-            }
-          }
+          txHash = await (this.chain = this.chain.catch(() => undefined).then(() => this.relayer.submit(rr, fee)));
         } catch (e) {
+          if (isTransportError(e)) {
+            // The node may have accepted the transaction before the connection broke.
+            summary.pending++;
+            console.error("[relay-server] recover submit unanswered", job.id, shortErr(e));
+            continue;
+          }
           this.jobs.transition(job.id, "failed", { error: `recovery submit failed: ${shortErr(e)}` });
           this.seen.delete(job.id);
           this.seen.delete(job.nonceKey);
           summary.failed++;
+          continue;
+        }
+        this.jobs.transition(job.id, "submitted", { txHash });
+        this.counters.submitted++;
+        if (!this.relayer.confirm) {
+          summary.pending++;
+          continue;
+        }
+        try {
+          const out = await this.relayer.confirm(txHash, rr, this.cfg.confirmTimeoutMs);
+          if (out.status === "success" && out.executed) {
+            this.jobs.transition(job.id, "confirmed");
+            summary.confirmed++;
+          } else {
+            const code = out.status !== "success" ? ERR.REVERTED : ERR.NOT_EXECUTED;
+            const rb = await this.rebutSignedReceipt(this.jobs.get(job.id) ?? job, rr);
+            this.jobs.transition(job.id, "reverted", { error: code, retryable: rb.stillExecutable });
+            summary.reverted++;
+          }
+        } catch (e) {
+          // Broadcast but not mined in time: same as the live path (202 pending), keep `submitted`.
+          summary.pending++;
+          console.error("[relay-server] recover confirm pending", txHash, shortErr(e));
         }
       }
     }
