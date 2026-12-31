@@ -115,6 +115,50 @@ test("watcher on anvil: rebuts a drained challenge and relays an executable one"
     await assert.rejects(walletOf(challenger).writeContract({ address: reg.address, abi: reg.abi, functionName: "slashCensored", args: [a.digest, relayerAcct.address] } as never));
     // A second scan finds nothing new.
     assert.equal((await w.scanOnce()).length, 0);
+
+    // D (rebut) and E (relay): the answer stays in the pool because the base fee moved above its maxFeePerGas. The retry
+    // must replace it at the same nonce. A second tx at the next nonce would queue behind the stuck one until the window
+    // ends and the bond is slashed. Nothing is mined while only the stuck tx is there: anvil evicts a tx it cannot
+    // include when it mines, a real node keeps it.
+    await send(relayerAcct, reg.address, reg.abi, "setPolicy", [eph.address, 50, 600]);
+    for (const [kind, outcome] of [["rebut", "rebutted"], ["relay", "executed"]] as const) {
+      const x = await post();
+      if (kind === "rebut") {
+        await t.setBalance({ address: x.stealth.address, value: parseEther("0.01") });
+        await send(x.stealth, eph.address, eph.abi, "transfer", [deployer.address, x.w.amount]);
+      }
+      const base = viemOps(relayer, params.address);
+      const nonceBefore = await pub.getTransactionCount({ address: relayerAcct.address });
+      const hashes: Hex[] = [];
+      let stuckFee = 0n;
+      let replaced = false;
+      await t.setAutomine(false);
+      const ops = {
+        ...base,
+        waitReceipt: async (hash: Hex) => {
+          hashes.push(hash);
+          if (hashes.length > 1) {
+            if (hashes.length === 2) {
+              replaced = (await pub.getTransaction({ hash: hashes[0]! }).catch(() => undefined)) === undefined;
+              await t.setNextBlockBaseFeePerGas({ baseFeePerGas: (stuckFee * 11n) / 10n });
+            }
+            await t.mine({ blocks: 1 });
+          } else {
+            stuckFee = (await pub.getTransaction({ hash })).maxFeePerGas!;
+          }
+          return (await pub.waitForTransactionReceipt({ hash, timeout: 1_000, pollingInterval: 50 })).status;
+        },
+      };
+      const sw = new ChallengeWatcher(ops, { log: () => {}, pollMs: 50, backoffBaseMs: 50, backoffMaxMs: 200, lookbackBlocks: 5n });
+      setTimeout(() => void sw.stop(), 15_000).unref(); // a regression ends as "stopped" instead of hanging
+      await sw.scanOnce();
+      const res = await sw.drain();
+      await t.setAutomine(true);
+      assert.equal(replaced, true, `${kind}: the stuck tx must be replaced, not queued behind`);
+      assert.equal([...res.entries()].find(([k]) => k.startsWith(x.digest.toLowerCase()))![1], outcome, kind);
+      assert.equal(hashes.length, 2, `${kind}: one stuck tx, one replacement`);
+      assert.equal(await pub.getTransactionCount({ address: relayerAcct.address, blockTag: "pending" }), nonceBefore + 1, `${kind}: nothing left queued`);
+    }
   } finally {
     anvil.kill();
   }

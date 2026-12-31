@@ -211,6 +211,10 @@ Server (`RelayServer` in `client/src/server.ts`):
 Watcher (`ChallengeWatcher` in `client/src/watcher.ts`): the next block to scan, a map of open challenge jobs and
 a map of finished outcomes. On start it scans back `LOOKBACK_BLOCKS` from the head. Every later scan
 reads the last 32 blocks again (`rescanBlocks`), so a lagging node or a short reorg does not hide a challenge.
+It also remembers the nonce and fees of its last answer to each challenge. If that tx is still unmined when the receipt
+wait times out, the retry replaces it at the same nonce with both fees at least 12.5% higher, up to `MAX_FEE_GWEI`
+(`URGENT_MAX_FEE_GWEI` close to the deadline, and always for a relayed withdrawal). This is in memory only: after a
+restart, or when another process uses the same key, a stuck tx has to be replaced by hand.
 
 Files written by other scripts, not by the server or the watcher: `script/DeploySepolia.s.sol` writes the
 deployment file (`deployments/sepolia.json` by default), and `client/scripts/smoke-sepolia.ts` rewrites

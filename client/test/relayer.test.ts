@@ -55,6 +55,9 @@ function relayer(stub: Stub = { calls: { getCode: 0, estimate: 0 } }, config: Re
     async estimateFeesPerGas() {
       return { maxFeePerGas: 2n, maxPriorityFeePerGas: 1n };
     },
+    async getTransactionCount() {
+      return 0;
+    },
     async estimateContractGas() {
       stub.calls.estimate++;
       if (stub.estimateError) throw stub.estimateError;

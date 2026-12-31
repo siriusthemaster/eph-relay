@@ -1,6 +1,6 @@
-import { type Address, type Hex, type PublicClient } from "viem";
+import { type Address, type Hex, type PublicClient, TransactionNotFoundError } from "viem";
 import { artifact } from "./abi.js";
-import type { Relayer } from "./relayer.js";
+import type { Relayer, TxSlot } from "./relayer.js";
 import { revertName } from "./revert.js";
 import { requireRpcArray, requireRpcBigInt, requireRpcBoolean } from "./rpcGuard.js";
 import type { Pull, Withdrawal } from "./types.js";
@@ -46,10 +46,14 @@ export interface ChainOps {
   maxFeePerGas(): Promise<bigint>;
   /** Gas estimate for proveUnexecutable. Throws a revert (StillExecutable, ProbeGas, ...) when it would fail. */
   estimateProve(ev: ChallengeEvent): Promise<bigint>;
-  sendProve(ev: ChallengeEvent, gas: bigint, maxFeePerGas: bigint): Promise<Hex>;
+  /**
+   * When an earlier answer to this challenge is still unmined, both senders replace it at its nonce instead of queueing a
+   * second tx behind it. `maxFeePerGasCap` bounds the fee of a replacement; above it they throw and the watcher retries.
+   */
+  sendProve(ev: ChallengeEvent, gas: bigint, maxFeePerGas: bigint, maxFeePerGasCap?: bigint): Promise<Hex>;
   waitReceipt(hash: Hex): Promise<"success" | "reverted">;
   /** Optional honest answer: relay the challenged withdrawal itself (it was executable when posted). */
-  execute?(ev: ChallengeEvent): Promise<Hex>;
+  execute?(ev: ChallengeEvent, maxFeePerGasCap?: bigint): Promise<Hex>;
 }
 
 export type WatcherLog = (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
@@ -243,7 +247,7 @@ export class ChallengeWatcher {
           if (name === "StillExecutable") {
             if (this.cfg.executeWhenExecutable && this.ops.execute) {
               const status = await this.enqueueTx(async () => {
-                const h = await this.ops.execute!(ev);
+                const h = await this.ops.execute!(ev, this.cfg.urgentMaxFeePerGasCap);
                 return { h, s: await this.ops.waitReceipt(h) };
               });
               if (status.s === "success") return "executed";
@@ -278,7 +282,7 @@ export class ChallengeWatcher {
           continue;
         }
         const { hash, status } = await this.enqueueTx(async () => {
-          const h = await this.ops.sendProve(ev, gas, fee);
+          const h = await this.ops.sendProve(ev, gas, fee, cap);
           this.cfg.log("info", "proveUnexecutable sent", { tx: h, gas: gas.toString() });
           return { hash: h, status: await this.ops.waitReceipt(h) };
         });
@@ -303,12 +307,51 @@ function short(e: unknown): string {
 
 const challengedEvent = (REG as readonly any[]).find((x) => x.type === "event" && x.name === "Challenged");
 
+/** Nodes accept a same-nonce replacement only if both fees rise by at least 10% (geth default). 12.5%, rounded up. */
+const bumped = (fee: bigint) => (fee * 9n + 7n) / 8n;
+const maxOf = (a: bigint, b: bigint) => (a > b ? a : b);
+
 /** ChainOps on a real node for this Relayer. `params` is the RelayerParams address. */
 export function viemOps(relayer: Relayer, params: Address, opts: { onExecutable?: boolean } = {}): ChainOps {
   const pub = relayer.pub as PublicClient;
   const reg = relayer.cfg.registry;
   const me = relayer.address;
   const args = (ev: ChallengeEvent) => [me, ev.withdrawal, ev.stealthSig, ev.pull] as const;
+  /** Last answer broadcast per challenge, kept so that a retry can replace it while it is unmined. */
+  const last = new Map<string, TxSlot & { hash: Hex }>();
+
+  /** True while `prev` still holds its nonce: not mined, and not dropped with the nonce given to another tx. */
+  async function holdsNonce(prev: TxSlot & { hash: Hex }, pending: number): Promise<boolean> {
+    if (prev.nonce < (await pub.getTransactionCount({ address: me, blockTag: "latest" }))) return false;
+    if (pending <= prev.nonce) return true; // this node dropped it; another node may still hold it, so keep the bump
+    try {
+      await pub.getTransaction({ hash: prev.hash });
+      return true;
+    } catch (e) {
+      if (e instanceof TransactionNotFoundError) return false; // the nonce belongs to some other tx: do not evict that
+      throw e;
+    }
+  }
+
+  /**
+   * Broadcast an answer. A fee spike can leave the previous answer unmined. The wallet would give the retry the next
+   * pending nonce, and that tx cannot be mined before the stuck one whatever it pays, so the window would run out.
+   */
+  async function answer(ev: ChallengeEvent, maxFeePerGas: bigint, tip: bigint, cap: bigint | undefined, send: (slot: TxSlot) => Promise<Hex>): Promise<Hex> {
+    const key = ChallengeWatcher.key(ev);
+    const prev = last.get(key);
+    const pending = await pub.getTransactionCount({ address: me, blockTag: "pending" });
+    let slot: TxSlot = { nonce: pending, maxFeePerGas, maxPriorityFeePerGas: tip };
+    if (prev && (await holdsNonce(prev, pending))) {
+      slot = { nonce: prev.nonce, maxFeePerGas: maxOf(maxFeePerGas, bumped(prev.maxFeePerGas)), maxPriorityFeePerGas: maxOf(tip, bumped(prev.maxPriorityFeePerGas)) };
+      if (cap !== undefined && slot.maxFeePerGas > cap) throw new Error(`replacement of ${prev.hash} needs maxFeePerGas ${slot.maxFeePerGas}, above the cap ${cap}`);
+    }
+    if (slot.maxPriorityFeePerGas > slot.maxFeePerGas) slot.maxPriorityFeePerGas = slot.maxFeePerGas;
+    const hash = await send(slot);
+    last.set(key, { ...slot, hash }); // only once accepted: a tx that never left must not claim a nonce
+    return hash;
+  }
+
   const ops: ChainOps = {
     // cacheTime 0: viem caches getBlockNumber for one polling interval (4 s). A stale head makes the scan skip the newest
     // blocks for that long, so a fresh Challenged event would be seen up to a full poll late, or missed by a one-shot scan.
@@ -353,19 +396,27 @@ export function viemOps(relayer: Relayer, params: Address, opts: { onExecutable?
       const fees = await pub.estimateFeesPerGas();
       return requireRpcBigInt(fees?.maxFeePerGas, "estimateFeesPerGas.maxFeePerGas");
     },
+    // "latest" explicitly: without a tag some nodes estimate on the pending state, where our own unmined rebuttal has
+    // already landed. The registry then answers StillExecutable and the stuck rebuttal would never be replaced.
     estimateProve: (ev) =>
-      pub.estimateContractGas({ address: reg, abi: REG, functionName: "proveUnexecutable", args: args(ev), account: relayer.wallet.account } as never),
-    async sendProve(ev, gas, maxFeePerGas) {
+      pub.estimateContractGas({ address: reg, abi: REG, functionName: "proveUnexecutable", args: args(ev), account: relayer.wallet.account, blockTag: "latest" } as never),
+    async sendProve(ev, gas, maxFeePerGas, cap) {
       const fees = await pub.estimateFeesPerGas();
-      const tip = fees.maxPriorityFeePerGas! < maxFeePerGas ? fees.maxPriorityFeePerGas! : maxFeePerGas;
-      return relayer.wallet.writeContract({ address: reg, abi: REG, functionName: "proveUnexecutable", args: args(ev), gas, maxFeePerGas, maxPriorityFeePerGas: tip } as never);
+      return answer(ev, maxFeePerGas, fees.maxPriorityFeePerGas!, cap, (slot) =>
+        relayer.wallet.writeContract({ address: reg, abi: REG, functionName: "proveUnexecutable", args: args(ev), gas, ...slot } as never),
+      );
     },
     async waitReceipt(hash) {
       return (await pub.waitForTransactionReceipt({ hash })).status;
     },
   };
   if (opts.onExecutable !== false) {
-    ops.execute = async (ev) => relayer.submit({ withdrawal: ev.withdrawal, stealthSig: ev.stealthSig, pull: ev.pull }, relayer.challengeFee(ev.withdrawal));
+    ops.execute = async (ev, cap) => {
+      const fees = await pub.estimateFeesPerGas();
+      return answer(ev, requireRpcBigInt(fees?.maxFeePerGas, "estimateFeesPerGas.maxFeePerGas"), fees.maxPriorityFeePerGas!, cap, (slot) =>
+        relayer.submit({ withdrawal: ev.withdrawal, stealthSig: ev.stealthSig, pull: ev.pull }, relayer.challengeFee(ev.withdrawal), slot),
+      );
+    };
   }
   return ops;
 }

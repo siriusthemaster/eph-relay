@@ -93,6 +93,9 @@ export type RelayerConfig = {
   keepLogs: false;
 };
 
+/** Explicit nonce and fees for one tx. Used to replace a tx of ours that is stuck in the mempool. */
+export type TxSlot = { nonce: number; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint };
+
 /**
  * Minimal relayer. It validates a request, simulates it, signs a Receipt, and submits it from its own
  * address, paying the gas. It only ever sees what is in the request (stealth address, token, amount,
@@ -166,7 +169,7 @@ export class Relayer {
   }
 
   /** Raw gas estimate, without headroom, and the max fee per gas it was made with. */
-  private async measure(req: RelayRequest, fee: bigint): Promise<{ gas: bigint; maxFeePerGas: bigint }> {
+  private async measure(req: RelayRequest, fee: bigint, blockTag?: "latest"): Promise<{ gas: bigint; maxFeePerGas: bigint }> {
     const fees = await this.pub.estimateFeesPerGas();
     const gas = await this.pub.estimateContractGas({
       address: this.cfg.forwarder,
@@ -176,6 +179,7 @@ export class Relayer {
       authorizationList: req.authorization && req.pull.mode === Mode.DELEGATE ? [req.authorization] : undefined,
       maxFeePerGas: fees.maxFeePerGas,
       maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+      blockTag,
     } as never);
     return { gas, maxFeePerGas: fees.maxFeePerGas };
   }
@@ -209,17 +213,22 @@ export class Relayer {
     return { receipt, signature };
   }
 
-  async submit(req: RelayRequest, fee: bigint): Promise<Hex> {
+  /**
+   * `slot` pins the nonce and fees (see TxSlot). Without it the wallet picks the next pending nonce and current fees.
+   * With it the gas estimate reads mined state only: on the pending state the tx being replaced has already executed.
+   */
+  async submit(req: RelayRequest, fee: bigint, slot?: TxSlot): Promise<Hex> {
     const w = req.withdrawal;
     if (BigInt(Math.floor(Date.now() / 1000)) < w.notBefore && this.wallet.chain.id !== 31337) {
       throw new Error("notBefore not reached; hold the request");
     }
-    const gas = await this.estimate(req, fee);
+    const gas = withHeadroom((await this.measure(req, fee, slot && "latest")).gas);
     return this.wallet.writeContract({
       address: this.cfg.forwarder,
       abi: FWD,
       ...call(req, fee),
       gas,
+      ...slot,
       authorizationList: req.authorization && req.pull.mode === Mode.DELEGATE ? [req.authorization] : undefined,
     } as never);
   }
