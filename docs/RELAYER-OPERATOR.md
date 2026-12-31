@@ -204,7 +204,9 @@ Server (`RelayServer` in `client/src/server.ts`):
 - rate limit timestamps per client IP (entries with no hit inside the window are pruned once there are more than
   10,000 IPs);
 - recently seen withdrawal digests and (chain, stealth, nonce) keys for 10 minutes, used to answer 409 on
-  duplicates (old entries are pruned once there are more than 5,000);
+  duplicates (old entries are pruned once there are more than 5,000). After 10 minutes a repeat is still answered
+  with 409 while the transaction already sent for that nonce has no receipt; it is accepted again only once that
+  transaction reverted or the node no longer knows it;
 - an in-flight set of (chain, stealth, nonce) keys while a request is being handled;
 - a promise chain that sends live transactions one at a time.
 

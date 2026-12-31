@@ -295,6 +295,12 @@ export class RelayJobStore {
     return [...this.jobs.values()].filter((j) => j.status === "broadcasting" || j.status === "submitted");
   }
 
+  /** Jobs whose transaction was sent but not settled yet, for this withdrawal digest or this (chain, stealth, nonce). */
+  submittedFor(id: Hex, nonceKey: string): PersistedRelayJob[] {
+    const key = id.toLowerCase();
+    return [...this.jobs.values()].filter((j) => j.status === "submitted" && (j.id === key || j.nonceKey === nonceKey));
+  }
+
   recordAccepted(input: {
     id: Hex;
     nonceKey: string;
@@ -304,7 +310,8 @@ export class RelayJobStore {
   }): PersistedRelayJob {
     const key = input.id.toLowerCase();
     const existing = this.jobs.get(key);
-    if (existing && existing.status !== "failed" && !existing.retryable) return existing;
+    // A failed or reverted job is over: the caller has just simulated the withdrawal again, so it gets a fresh job.
+    if (existing && existing.status !== "failed" && existing.status !== "reverted") return existing;
     const t = this.now();
     const job: PersistedRelayJob = {
       id: key as Hex,

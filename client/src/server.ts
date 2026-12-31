@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import type { Address, Hex } from "viem";
 import {
   RelayJobStore,
+  canTransition,
   deserializeReceipt,
   deserializeRelayRequest,
   serializeReceipt,
@@ -33,6 +34,8 @@ export interface RelayerLike {
    * Optional so stubs and old adapters keep working; without it the server cannot tell a revert from a success.
    */
   confirm?(txHash: Hex, req: RelayRequest, timeoutMs: number): Promise<RelayOutcome>;
+  /** True only when the node answers that it does not know this tx (dropped from the mempool). Throws if it gives no answer. */
+  isDropped?(txHash: Hex): Promise<boolean>;
   /** RELAY-01 rebuttal for a challenged withdrawal that can no longer execute. Throws if it is still executable. */
   proveUnexecutable?(req: RelayRequest): Promise<Hex>;
   /**
@@ -124,6 +127,9 @@ export type RecoverySummary = {
   /** Outcome still unknown (no receipt yet, or the RPC did not answer). The job stays in flight for the next recover(). */
   pending: number;
 };
+
+/** How long a repeated request waits for the receipt of the transaction already sent for it, ms. */
+const SETTLE_TIMEOUT_MS = 5_000;
 
 const HEX32_RE = /^0x[0-9a-fA-F]{64}$/u;
 
@@ -690,6 +696,39 @@ export class RelayServer {
     }
   }
 
+  /**
+   * The 10 minute dedupe window can end while a sent transaction is still unmined, or was mined after the 202 answer.
+   * Settle such a job before its withdrawal is accepted again: signing a second Receipt for it would promise a relay
+   * that the job store then refuses to broadcast. Returns "open" when the outcome is still unknown.
+   */
+  private async settleSubmitted(job: PersistedRelayJob): Promise<"open" | "executed" | "closed"> {
+    const txHash = job.txHash;
+    if (!txHash || !job.request) return "open";
+    const rr = deserializeRelayRequest(job.request);
+    try {
+      if (await this.relayer.isDropped?.(txHash)) {
+        this.jobs.transition(job.id, "failed", { error: "transaction dropped" });
+        return "closed";
+      }
+      if (!this.relayer.confirm) return "open";
+      const out = await this.relayer.confirm(txHash, rr, Math.min(this.cfg.confirmTimeoutMs, SETTLE_TIMEOUT_MS));
+      if (out.status === "success" && out.executed) {
+        this.jobs.transition(job.id, "confirmed");
+        return "executed";
+      }
+      this.counters.reverted++;
+      const { stillExecutable } = await this.rebutSignedReceipt(job, rr);
+      this.jobs.transition(job.id, "reverted", {
+        error: out.status !== "success" ? ERR.REVERTED : ERR.NOT_EXECUTED,
+        retryable: stillExecutable,
+      });
+      return "closed";
+    } catch (e) {
+      console.error("[relay-server] still unconfirmed", txHash, shortErr(e));
+      return "open";
+    }
+  }
+
   private async relayLocked(
     res: ServerResponse,
     rr: RelayRequest,
@@ -699,6 +738,12 @@ export class RelayServer {
     reject: (code: number, error: string) => void,
   ) {
     const w = rr.withdrawal;
+
+    for (const job of this.jobs.submittedFor(digest, nonceKey)) {
+      const state = await this.settleSubmitted(job);
+      if (state === "open") return reject(409, ERR.IN_FLIGHT);
+      if (state === "executed") return reject(409, "duplicate request");
+    }
 
     // Validation + simulation (estimateGas and eth_call). Nothing is broadcast here.
     let fee: bigint, gas: bigint;
@@ -730,7 +775,9 @@ export class RelayServer {
     }
 
     // Persist accepted state atomically before entering the broadcast queue.
-    this.jobs.recordAccepted({ id: digest, nonceKey, fee, gas, request: rr });
+    const job = this.jobs.recordAccepted({ id: digest, nonceKey, fee, gas, request: rr });
+    // Never sign a Receipt for a job that can no longer be broadcast (for example already confirmed).
+    if (!canTransition(job.status, "submitted")) return reject(409, "duplicate request");
 
     // Live: sign a receipt, persist intent BEFORE broadcast, then send one transaction at a time.
     let signed: { receipt: Receipt; signature: Hex } | undefined;
@@ -825,6 +872,7 @@ export function fromRelayer(r: import("./relayer.js").Relayer): RelayerLike {
     balance: () => r.pub.getBalance({ address: r.address }),
     blockNumber: async () => r.pub.getBlockNumber({ cacheTime: 0 }),
     confirm: (h, q, t) => r.confirm(h, q, t),
+    isDropped: (h) => r.isDropped(h),
     proveUnexecutable: (q) => r.proveUnexecutable(q),
     proveReceiptUnexecutable: (rc, sig, q) => r.proveReceiptUnexecutable(rc, sig, q),
   };
