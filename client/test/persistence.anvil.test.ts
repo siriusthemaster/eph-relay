@@ -284,42 +284,27 @@ test(
       const digest2 = baseAdapter.digest(job2.w);
       // Persist directly to disk as `broadcasting` to simulate a hard kill right between disk flush and RPC send
       const storePreCrash = new RelayJobStore({ filePath: storePath });
-      const { fee: fee2, gas: gas2 } = await baseAdapter.validate(
-        {
-          withdrawal: job2.w,
-          stealthSig: job2.json.stealthSig,
-          pull: {
-            mode: job2.json.pull.mode,
-            permitDeadline: BigInt(job2.json.pull.permitDeadline),
-            v: job2.json.pull.v,
-            r: job2.json.pull.r,
-            s: job2.json.pull.s,
-            permit2Nonce: BigInt(job2.json.pull.permit2Nonce),
-            permit2Deadline: BigInt(job2.json.pull.permit2Deadline),
-            permit2Signature: job2.json.pull.permit2Signature,
-          },
+      const req2 = {
+        withdrawal: job2.w,
+        stealthSig: job2.json.stealthSig,
+        pull: {
+          mode: job2.json.pull.mode,
+          permitDeadline: BigInt(job2.json.pull.permitDeadline),
+          v: job2.json.pull.v,
+          r: job2.json.pull.r,
+          s: job2.json.pull.s,
+          permit2Nonce: BigInt(job2.json.pull.permit2Nonce),
+          permit2Deadline: BigInt(job2.json.pull.permit2Deadline),
+          permit2Signature: job2.json.pull.permit2Signature,
         },
-        await now(),
-      );
+      };
+      const { fee: fee2, gas: gas2 } = await baseAdapter.validate(req2, await now());
       storePreCrash.recordAccepted({
         id: digest2,
         nonceKey: `31337:${job2.w.stealth.toLowerCase()}:${job2.w.nonce}`,
         fee: fee2,
         gas: gas2,
-        request: {
-          withdrawal: job2.w,
-          stealthSig: job2.json.stealthSig,
-          pull: {
-            mode: job2.json.pull.mode,
-            permitDeadline: BigInt(job2.json.pull.permitDeadline),
-            v: job2.json.pull.v,
-            r: job2.json.pull.r,
-            s: job2.json.pull.s,
-            permit2Nonce: BigInt(job2.json.pull.permit2Nonce),
-            permit2Deadline: BigInt(job2.json.pull.permit2Deadline),
-            permit2Signature: job2.json.pull.permit2Signature,
-          },
-        },
+        request: req2,
       });
       storePreCrash.transition(digest2, "broadcasting");
 
@@ -338,6 +323,19 @@ test(
       // Idempotent second recover() does nothing
       const rec3 = await srv3.recover();
       assert.equal(rec3.recovered, 0);
+
+      // --- Scenario 2b: Crash after the tx was mined but before its hash was saved. The replay simulation reverts
+      // AlreadyExecuted, so the job is confirmed: not failed, not sent again. ---
+      const mined = new RelayJobStore();
+      mined.recordAccepted({ id: digest2, nonceKey: "2b", fee: fee2, gas: gas2, request: req2 });
+      mined.transition(digest2, "broadcasting");
+      const srv2b = new RelayServer(
+        { ...baseAdapter, submit: async () => assert.fail("must not broadcast an executed withdrawal") },
+        { ...DEFAULTS, dryRun: false, jobStore: mined },
+      );
+      const rec2b = await srv2b.recover();
+      assert.equal(rec2b.confirmed, 1);
+      assert.equal(mined.get(digest2)?.status, "confirmed");
 
       // --- Scenario 3: Pre-broadcast submit failure leaves `failed`, zero phantom pending rows ---
       const job3 = await mk();
