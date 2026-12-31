@@ -40,6 +40,8 @@ export interface RelayerLike {
    * stealth balance is intact and no challenge is open (proveUnexecutable reverts StillExecutable in that case).
    */
   proveReceiptUnexecutable?(receipt: Receipt, receiptSignature: Hex, req: RelayRequest): Promise<Hex>;
+  /** Latest block the node reports. Optional so older adapters keep working; GET /health then reports null. */
+  blockNumber?(): Promise<bigint>;
 }
 
 /** What the chain says about one relay tx. */
@@ -87,6 +89,10 @@ export type ServerConfig = {
   confirmTimeoutMs: number;
   /** TTL for caching relayer.balance() on GET /status, ms (prevents RPC amplification). */
   statusBalanceCacheMs?: number;
+  /** Public version string reported by GET /health. Defaults to "2.1". */
+  version?: string;
+  /** TTL for caching the block number read by GET /health, ms. Defaults to 12 s so polling does not amplify RPC load. */
+  healthBlockCacheMs?: number;
 };
 
 export const DEFAULTS: Omit<ServerConfig, "dryRun"> = {
@@ -119,6 +125,10 @@ export type RecoverySummary = {
 
 const HEX32_RE = /^0x[0-9a-fA-F]{64}$/u;
 
+/** Browser origins allowed to read GET /health. Read-only and public, so no credentials are involved. */
+export const HEALTH_CORS_ORIGINS: ReadonlySet<string> = new Set(["https://eph.money", "https://www.eph.money"]);
+export const HEALTH_VERSION = "2.1";
+
 export class RelayServer {
   readonly counters: Counters = { accepted: 0, submitted: 0, failed: 0, rejected: 0, rateLimited: 0, dryRun: 0, reverted: 0, feeShort: 0, unconfirmed: 0 };
   readonly startedAt = Date.now();
@@ -134,6 +144,8 @@ export class RelayServer {
   private inflight = new Set<string>();
   private chain: Promise<any> = Promise.resolve(); // serialises live sends (one nonce at a time)
   private cachedBalance: { value: bigint; at: number } | null = null;
+  private cachedBlock: { value: number | null; at: number } | null = null;
+  private blockRead: Promise<number | null> | null = null;
   private server?: Server;
 
   constructor(
@@ -405,6 +417,103 @@ export class RelayServer {
     };
   }
 
+  private healthCors(req: IncomingMessage): Record<string, string> {
+    const origin = req.headers.origin;
+    if (typeof origin === "string" && HEALTH_CORS_ORIGINS.has(origin)) {
+      return { "access-control-allow-origin": origin, vary: "origin" };
+    }
+    if (this.cfg.corsOrigin) return { "access-control-allow-origin": this.cfg.corsOrigin, vary: "origin" };
+    return {};
+  }
+
+  private healthJson(req: IncomingMessage, res: ServerResponse, code: number, body: unknown, extra: Record<string, string> = {}) {
+    const s = JSON.stringify(body);
+    res.writeHead(code, {
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(s),
+      // Short shared cache keeps repeated reads off the process and the RPC.
+      "cache-control": code === 200 ? "public, max-age=15" : "no-store",
+      "x-content-type-options": "nosniff",
+      ...this.healthCors(req),
+      ...extra,
+    });
+    res.end(s);
+  }
+
+  private async lastBlockSeen(): Promise<number | null> {
+    const ttl = this.cfg.healthBlockCacheMs ?? 12_000;
+    const now = this.now();
+    if (this.cachedBlock && now - this.cachedBlock.at < ttl) return this.cachedBlock.value;
+    if (!this.relayer.blockNumber) return null;
+    if (!this.blockRead) {
+      this.blockRead = (async () => {
+        try {
+          const n = await this.relayer.blockNumber!();
+          const v = typeof n === "bigint" && n >= 0n && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : null;
+          this.cachedBlock = { value: v, at: this.now() };
+          return v;
+        } catch {
+          // Keep the last good value if there is one, and retry after the TTL.
+          const v = this.cachedBlock?.value ?? null;
+          this.cachedBlock = { value: v, at: this.now() };
+          return v;
+        } finally {
+          this.blockRead = null;
+        }
+      })();
+    }
+    return this.blockRead;
+  }
+
+  private lastSuccessfulRelayAt(): string | null {
+    let latest = 0;
+    for (const job of this.jobs.list()) {
+      if (job.status === "confirmed" && Number.isFinite(job.updatedAt) && job.updatedAt > latest) latest = job.updatedAt;
+    }
+    return latest > 0 ? new Date(latest).toISOString() : null;
+  }
+
+  private async health(req: IncomingMessage, res: ServerResponse) {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        ...this.healthCors(req),
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-max-age": "600",
+        "cache-control": "no-store",
+      });
+      return void res.end();
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return this.healthJson(req, res, 404, { ok: false, error: "not found" });
+    }
+    const lastBlockSeen = await this.lastBlockSeen();
+    const body = {
+      ok: true,
+      version: this.cfg.version ?? HEALTH_VERSION,
+      chainId: this.relayer.chainId,
+      registry: this.relayer.cfg.registry,
+      lastBlockSeen,
+      lastSuccessfulRelayAt: this.lastSuccessfulRelayAt(),
+      uptimeSeconds: Math.max(0, Math.floor((this.now() - this.startedAt) / 1000)),
+      // Kept for existing clients of the earlier /health response.
+      relayer: this.relayer.address,
+      contracts: { forwarder: this.relayer.cfg.forwarder, registry: this.relayer.cfg.registry, tank: this.relayer.cfg.tank },
+      uptimeSec: Math.max(0, Math.floor((this.now() - this.startedAt) / 1000)),
+    };
+    if (req.method === "HEAD") {
+      const s = JSON.stringify(body);
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(s),
+        "cache-control": "public, max-age=15",
+        "x-content-type-options": "nosniff",
+        ...this.healthCors(req),
+      });
+      return void res.end();
+    }
+    return this.healthJson(req, res, 200, body);
+  }
+
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       // Exact match on the raw target: nothing is normalised or decoded before routing (see route.ts).
@@ -420,14 +529,8 @@ export class RelayServer {
         });
         return void res.end();
       }
-      if (req.method === "GET" && pathname === "/health") {
-        return this.json(res, 200, {
-          ok: true,
-          chainId: this.relayer.chainId,
-          relayer: this.relayer.address,
-          contracts: { forwarder: this.relayer.cfg.forwarder, registry: this.relayer.cfg.registry, tank: this.relayer.cfg.tank },
-          uptimeSec: Math.floor((this.now() - this.startedAt) / 1000),
-        });
+      if (pathname === "/health") {
+        return await this.health(req, res);
       }
       if (req.method === "GET" && pathname === "/status") {
         const qIdx = req.url?.indexOf("?") ?? -1;
@@ -693,6 +796,7 @@ export function fromRelayer(r: import("./relayer.js").Relayer): RelayerLike {
     digest: (w) => r.digest(w),
     maxFeePerGas: async () => (await r.pub.estimateFeesPerGas()).maxFeePerGas,
     balance: () => r.pub.getBalance({ address: r.address }),
+    blockNumber: async () => r.pub.getBlockNumber({ cacheTime: 0 }),
     confirm: (h, q, t) => r.confirm(h, q, t),
     proveUnexecutable: (q) => r.proveUnexecutable(q),
     proveReceiptUnexecutable: (rc, sig, q) => r.proveReceiptUnexecutable(rc, sig, q),
