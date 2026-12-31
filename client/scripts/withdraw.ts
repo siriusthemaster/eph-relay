@@ -154,7 +154,17 @@ async function main() {
     { withdrawal: w, stealthSig, pull },
     (_k, v) => (typeof v === "bigint" ? v.toString() : v),
   );
-  const r = await fetch(relayUrl + "/relay", { method: "POST", headers: { "content-type": "application/json" }, body });
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  const apiKey = process.env.RELAY_API_KEY;
+  if (apiKey) {
+    const target = new URL(relayUrl);
+    const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname);
+    if (target.protocol !== "https:" && !(target.protocol === "http:" && loopback)) {
+      die("RELAY_API_KEY is sent only over HTTPS or to a loopback relay");
+    }
+    headers.authorization = "Bearer " + apiKey;
+  }
+  const r = await fetch(relayUrl + "/relay", { method: "POST", headers, body });
   const out = (await r.json()) as any;
   if (!out.ok) die(`relay answered ${r.status}: ${out.error}`);
   if (out.dryRun) {
