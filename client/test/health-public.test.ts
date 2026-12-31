@@ -106,3 +106,41 @@ test("health without a block reader reports null, HEAD works, POST stays 404", a
     assert.equal((await fetch(`${u}/health`, { method: "POST" })).status, 404);
   });
 });
+
+test("health answers within its time limit when the node never replies, and picks up the late block", async () => {
+  let clock = 1_800_000_000_000;
+  let reads = 0;
+  let release: (n: bigint) => void = () => undefined;
+  const r = stub({
+    blockNumber: () => {
+      reads++;
+      return reads === 1 ? Promise.resolve(100n) : new Promise<bigint>((ok) => { release = ok; });
+    },
+  });
+  await run({ healthBlockTimeoutMs: 50, healthBlockCacheMs: 1_000 }, r, () => clock, async (u) => {
+    const get = async () => {
+      const res = await fetch(`${u}/health`, { signal: AbortSignal.timeout(3_000) });
+      assert.equal(res.status, 200);
+      return (await res.json() as { lastBlockSeen: number | null }).lastBlockSeen;
+    };
+    assert.equal(await get(), 100);
+    clock += 1_000; // cache expired, and the node now hangs
+    assert.equal(await get(), 100);
+    // Polling during the stall joins the pending read instead of adding more.
+    assert.deepEqual(await Promise.all([get(), get()]), [100, 100]);
+    assert.equal(reads, 2);
+    release(101n);
+    await new Promise((ok) => setImmediate(ok));
+    assert.equal(await get(), 101);
+    assert.equal(reads, 2);
+  });
+});
+
+test("health reports null within its time limit when the first block read hangs", async () => {
+  await run({ healthBlockTimeoutMs: 50 }, stub({ blockNumber: () => new Promise<bigint>(() => undefined) }), () => Date.now(), async (u) => {
+    const res = await fetch(`${u}/health`, { signal: AbortSignal.timeout(3_000) });
+    const h = await res.json() as Record<string, unknown>;
+    assert.equal(h.ok, true);
+    assert.equal(h.lastBlockSeen, null);
+  });
+});
