@@ -11,6 +11,7 @@ import {
   type Transport,
   type WalletClient,
   type SignedAuthorization,
+  TransactionNotFoundError,
 } from "viem";
 import { artifact } from "./abi.js";
 import { Mode, NO_SPONSOR, receiptTypes, type Pull, type Receipt, type Sponsor, type Withdrawal } from "./types.js";
@@ -232,6 +233,17 @@ export class Relayer {
   async confirm(txHash: Hex, req: RelayRequest, timeoutMs = 90_000): Promise<{ status: "success" | "reverted"; executed: boolean; feeReceived: bigint }> {
     const rc = await this.pub.waitForTransactionReceipt({ hash: txHash, timeout: timeoutMs });
     return outcomeFromLogs(rc.status, rc.logs, { forwarder: this.cfg.forwarder, digest: this.digest(req.withdrawal), token: req.withdrawal.token, relayer: this.address });
+  }
+
+  /** True only when the node says it does not know the transaction. Any other error is thrown, not read as "dropped". */
+  async isDropped(txHash: Hex): Promise<boolean> {
+    try {
+      await this.pub.getTransaction({ hash: txHash });
+      return false;
+    } catch (e) {
+      if (e instanceof TransactionNotFoundError) return true;
+      throw e;
+    }
   }
 
   /**
