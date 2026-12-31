@@ -171,6 +171,7 @@ chain 1 needs `ALLOW_MAINNET=1`). Tests: `client/test/watcher.test.ts` (state ma
 watcher. No new dependencies (node:http + viem).
 
 - `GET /health` -> `{ ok, chainId, relayer, contracts, uptimeSec }`
+- `GET /health` also returns `{ version, registry, lastBlockSeen, lastSuccessfulRelayAt, uptimeSeconds }`. It is read-only, cached for 15 s, and allows browser reads from `https://eph.money`. `lastBlockSeen` is cached for 12 s. `lastSuccessfulRelayAt` is the time of the latest confirmed relay job, or null.
 - `GET /status` -> live config (fee floor and caps, rate limit, dry-run flag), relayer balance, counters (accepted, submitted, failed, rejected, rateLimited, dryRun)
 - `POST /relay` -> body `{ withdrawal, stealthSig, pull, authorization?, sponsor?, sink? }`, numbers as decimal strings (a `Withdrawal` + `Pull` as in `src/types.ts`). Unknown fields are rejected.
   Checks, in order: rate limit per IP (429), optional Bearer key (401), JSON content-type and body cap (415/413), strict schema (400), deadline, notBefore, exclusive relayer, token allowlist, fee bps cap, duplicate (409), network gas price cap (503), `Relayer.validate` (fee floor vs signed `maxFee`, gas estimate, EIP-8151 signer class), gas cap, then an `eth_call` of the exact transaction (422 on revert). With `RELAY_DRY_RUN=true` it stops there and answers `{ ok, dryRun: true, fee, gas }`. Live, it signs a Receipt and sends one transaction at a time, answering `{ txHash, receipt, receiptSignature }`.

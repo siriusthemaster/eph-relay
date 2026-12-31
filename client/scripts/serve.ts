@@ -60,6 +60,7 @@ async function main() {
     trustProxy: env("TRUST_PROXY", "0") === "1",
     confirmTimeoutMs: Number(env("CONFIRM_TIMEOUT_SEC", "90")) * 1000,
     corsOrigin: opt("CORS_ORIGIN"),
+    version: opt("RELAY_VERSION"),
   });
   const port = Number(env("PORT", "8787"));
   await server.listen(port, host);
