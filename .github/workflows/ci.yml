@@ -30,6 +30,11 @@ jobs:
       - run: forge test -vv
       - name: Build matches pins.json
         run: scripts/pins-check.sh
+        env:
+          # pull request head branch, so proposal/* branches get the proposal pins comparison
+          PINS_HEAD_REF: ${{ github.head_ref }}
+          # base commit of the pull request, the reference for the proposal pins comparison
+          PINS_BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
   client:
     runs-on: ubuntu-latest
