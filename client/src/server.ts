@@ -93,6 +93,8 @@ export type ServerConfig = {
   version?: string;
   /** TTL for caching the block number read by GET /health, ms. Defaults to 12 s so polling does not amplify RPC load. */
   healthBlockCacheMs?: number;
+  /** Longest GET /health waits for the block number, ms. Defaults to 2 s; a slower node never delays the answer further. */
+  healthBlockTimeoutMs?: number;
 };
 
 export const DEFAULTS: Omit<ServerConfig, "dryRun"> = {
@@ -462,7 +464,17 @@ export class RelayServer {
         }
       })();
     }
-    return this.blockRead;
+    // A node that accepts the connection but never answers holds this read for viem's full timeout and retries
+    // (about 40 s). Answer with the last good value instead; the read keeps running and fills the cache if it succeeds.
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<number | null>((ok) => {
+      timer = setTimeout(() => ok(this.cachedBlock?.value ?? null), this.cfg.healthBlockTimeoutMs ?? 2_000);
+    });
+    try {
+      return await Promise.race([this.blockRead, timedOut]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private lastSuccessfulRelayAt(): string | null {
