@@ -40,7 +40,7 @@ Required checks for every task: `git submodule update --init --recursive`, `forg
 
 ## T4: Client tests for buildPoolWithdrawal boundaries and randomNotBefore
 
-- Status: open
+- Status: in progress (PR #15)
 - Why: `client/src/pool.ts` refuses a deposit that could fall below the pool minimum and a recovery address other than the stealth address; `client/src/wallet.ts` `randomNotBefore` picks a delay in a range. The minimum boundary (exactly equal to the minimum) and an inverted range (`minSec > maxSec`) are not pinned by tests.
 - Do: add tests for `amount - maxFee` exactly equal to the pool minimum and one unit below, and for `randomNotBefore` with `minSec == maxSec` and `minSec > maxSec`. Record the current behaviour; if `minSec > maxSec` gives a delay below `nowSec`, describe it in the PR and do not change behaviour without noting it.
 - Acceptance criteria:
