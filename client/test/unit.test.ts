@@ -46,6 +46,73 @@ test("EIP-8151 signer code classes", () => {
   assert.equal(classifySignerCode("0x6000"), "contract");
 });
 
+test("classifySignerCode: absent code is empty", () => {
+  assert.equal(classifySignerCode(null), "empty");
+  assert.equal(classifySignerCode(undefined), "empty");
+  assert.equal(classifySignerCode("0x"), "empty");
+  // Not a valid Hex, but a falsy value must not be read as contract code.
+  assert.equal(classifySignerCode("" as `0x${string}`), "empty");
+});
+
+test("classifySignerCode: hex case does not change the class", () => {
+  assert.equal(classifySignerCode(`0xEF0100${"AB".repeat(20)}`), "delegated-ecdsa-enabled");
+  assert.equal(classifySignerCode(`0xEf0100${"ab".repeat(20)}`), "delegated-ecdsa-enabled");
+  assert.equal(classifySignerCode(`0xEF0101${"AB".repeat(20)}`), "delegated-ecdsa-disabled");
+  assert.equal(classifySignerCode(`0xeF0101${"ab".repeat(20)}`), "delegated-ecdsa-disabled");
+  // A mixed-case delegate address is still exactly 20 bytes.
+  assert.equal(classifySignerCode(`0xef0100${"aB".repeat(20)}`), "delegated-ecdsa-enabled");
+});
+
+test("classifySignerCode: 0xef0100 and 0xef0101 need exactly 23 bytes", () => {
+  for (const ver of ["00", "01"]) {
+    const ok = ver === "00" ? "delegated-ecdsa-enabled" : "delegated-ecdsa-disabled";
+    assert.equal(classifySignerCode(`0xef01${ver}${d}`), ok, `23 bytes, version ${ver}`);
+    assert.equal(classifySignerCode(`0xef01${ver}${d}00`), "contract", `24 bytes, version ${ver}`);
+    assert.equal(classifySignerCode(`0xef01${ver}${d.slice(2)}`), "contract", `22 bytes, version ${ver}`);
+    assert.equal(classifySignerCode(`0xef01${ver}`), "contract", `indicator without an address, version ${ver}`);
+    assert.equal(classifySignerCode(`0xef01${ver}${"11".repeat(32)}`), "contract", `35 bytes, version ${ver}`);
+  }
+});
+
+test("classifySignerCode: 23-byte code with an unknown version byte is contract code", () => {
+  for (const ver of ["02", "03", "10", "ff"]) {
+    assert.equal(classifySignerCode(`0xef01${ver}${d}`), "contract", `version ${ver}`);
+  }
+  // Wrong magic byte or wrong second byte, with a valid version byte and length.
+  assert.equal(classifySignerCode(`0xee0100${d}`), "contract");
+  assert.equal(classifySignerCode(`0xef0000${d}`), "contract");
+  assert.equal(classifySignerCode(`0xef0001${d}`), "contract");
+});
+
+test("classifySignerCode: an odd-length hex string is contract code, not a delegation indicator", () => {
+  // 0xef0100 plus 39 hex digits: 45 digits in all, one short of 46.
+  assert.equal(classifySignerCode(`0xef0100${d.slice(0, -1)}` as `0x${string}`), "contract");
+  // 47 digits, one over.
+  assert.equal(classifySignerCode(`0xef0100${d}0` as `0x${string}`), "contract");
+});
+
+test("classifySignerCode: the classifier checks the prefix and length, not the delegate address", () => {
+  // A delegation to the zero address is what EIP-7702 uses to clear a delegation, so eth_getCode never returns it;
+  // if one ever came back, the classifier still reads it as an ECDSA-enabled indicator.
+  assert.equal(classifySignerCode(`0xef0100${"00".repeat(20)}`), "delegated-ecdsa-enabled");
+  assert.equal(classifySignerCode(`0xef0101${"00".repeat(20)}`), "delegated-ecdsa-disabled");
+  assert.equal(classifySignerCode(`0xef0100${"ff".repeat(20)}`), "delegated-ecdsa-enabled");
+});
+
+test("classifySignerCode: short or ordinary code is contract code", () => {
+  assert.equal(classifySignerCode("0x00"), "contract");
+  assert.equal(classifySignerCode("0xef"), "contract");
+  assert.equal(classifySignerCode("0xef01"), "contract");
+  assert.equal(classifySignerCode(`0x6080604052${"00".repeat(18)}`), "contract", "23 bytes of ordinary code");
+});
+
+test("classifySignerCode: each class maps to the expected ecrecoverAllowed answer", () => {
+  assert.equal(ecrecoverAllowed(classifySignerCode(`0xef0100${d}`)), true);
+  assert.equal(ecrecoverAllowed(classifySignerCode(`0xef0101${d}`)), false);
+  assert.equal(ecrecoverAllowed(classifySignerCode(`0xef0102${d}`)), false, "unknown version is treated as contract code");
+  assert.equal(ecrecoverAllowed(classifySignerCode(null)), true);
+});
+
 test("only empty and ECDSA-enabled delegation keep ecrecover", () => {
   assert.equal(ecrecoverAllowed("empty"), true);
   assert.equal(ecrecoverAllowed("delegated-ecdsa-enabled"), true);

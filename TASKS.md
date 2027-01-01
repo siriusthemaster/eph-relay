@@ -20,7 +20,7 @@ Required checks for every task: `git submodule update --init --recursive`, `forg
 
 ## T2: Edge cases for classifySignerCode
 
-- Status: open
+- Status: in progress (PR #14)
 - Why: `client/src/signerClass.ts` classifies raw account code for the EIP-8151 check. Existing tests cover the main classes, but boundary inputs (uppercase hex, `0xef0100`/`0xef0101` with the wrong length, `null`/`undefined`, a 23-byte code with an unknown version byte) are not pinned.
 - Do: add tests for those inputs and record the expected class for each, following the doc comment in the file. Fix the classifier only if it disagrees with its own doc comment.
 - Acceptance criteria:
