@@ -1,0 +1,5 @@
+# Restrict Halmos to check_* symbolic tests.
+# Foundry fuzz invariant_* suites (test/GasTank.invariant.t.sol,
+# test/Registry.invariant.t.sol) use deployCode(string,bytes) and run under forge test.
+[global]
+function = "check_"
